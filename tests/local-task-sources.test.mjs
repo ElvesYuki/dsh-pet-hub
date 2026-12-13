@@ -113,6 +113,73 @@ test('DSH aggregate samples running summaries only and fails closed until bounde
   assert.equal(await reader.read({signal: AbortSignal.abort()}).then(() => false, e => e.name), 'AbortError');
 });
 
+test('DSH aggregate settles only explicit outcomes and reads still-visible retirees once', async () => {
+  let now = 0, fail = false;
+  const sessions = new Map(), reads = [];
+  function add(sessionId) { sessions.set(sessionId, {running: false, events: []}); }
+  function event(sessionId, type, data = {}) {
+    const session = sessions.get(sessionId);
+    session.events.push({type: 'event', event: {seq: session.events.length, type, data}});
+    session.running = type !== 'turn/end';
+  }
+  const start = id => event(id, 'turn/start');
+  const end = (id, kind) => event(id, 'turn/end', {reason: {kind}});
+  const reader = openDshTaskAggregate('group', () => {
+    if (fail) throw Error('fixture list unavailable');
+    return {items: [...sessions].map(([sessionId, {running}]) => ({sessionId, running}))};
+  }, ({sessionId}) => {
+    reads.push(sessionId);
+    const {running, events} = sessions.get(sessionId);
+    return {cursor: events.length - 1, active: true, running, pendingInput: []};
+  }, ({address: {sessionId}, throughSeq}) => ({cursor: throughSeq, records: sessions.get(sessionId).events}), {now: () => now});
+  const read = time => { now = time; return reader.read({signal: AbortSignal.timeout(1000)}); };
+
+  for (const id of ['a', 'b', 'old']) add(id);
+  start('old'); end('old', 'error');
+  assert.equal((await read(0)).state, null);
+  start('a'); start('b');
+  assert.equal((await read(3000)).state, 'thinking');
+  end('a', 'timeout');
+  assert.equal((await read(4000)).state, 'thinking');
+  end('b', 'completed');
+  assert.equal((await read(5000)).state, null);
+  const failed = await read(6000);
+  assert.equal(failed.state, 'error');
+  assert.deepEqual(await read(7000), failed);
+  assert.deepEqual(reads, ['a', 'b', 'a', 'b', 'a', 'b']);
+
+  start('a');
+  assert.equal((await read(9000)).state, 'thinking');
+  end('a', 'completed');
+  const complete = await read(12000); // The list flips before the first terminal sample.
+  assert.deepEqual(reads.slice(-2), ['a', 'a']);
+  assert.equal(complete.state, 'success');
+  assert.notEqual(complete.batchId, failed.batchId);
+  assert.deepEqual(await read(13000), complete);
+
+  start('a');
+  assert.equal((await read(15000)).state, 'thinking');
+  end('a', 'aborted');
+  assert.equal((await read(18000)).state, null);
+
+  start('a'); start('b');
+  assert.equal((await read(21000)).state, 'thinking');
+  end('a', 'error');
+  assert.equal((await read(22000)).state, 'thinking');
+  fail = true;
+  await assert.rejects(read(24000), /fixture list unavailable/);
+  fail = false;
+  end('b', 'completed');
+  assert.equal((await read(27000)).state, null);
+
+  start('a');
+  assert.equal((await read(30000)).state, 'thinking');
+  sessions.delete('a'); // Removed from the visible list before a final read.
+  await assert.rejects(read(33000), /dsh_task_list_changed/);
+  assert.equal(reads.at(-1), 'a');
+  assert.equal((await read(36000)).state, null);
+});
+
 test('Codex reader verifies the six phases over a bounded local WebSocket and closes on cancellation', async t => {
   const dir = mkdtempSync('/tmp/vp8-codex-');
   const server = createServer();
@@ -221,7 +288,8 @@ test('persisted source choice survives reopen and switches only after old reader
     history.push(source);
     const drain = Promise.withResolvers();
     jobs.push({drain, onSample, extended, id});
-    return {done: drain.promise, close() { return drain.promise; }};
+    return {done: drain.promise, playback: () => source === 'dsh' ? {action: 2, phase: 'accepted'} : null,
+      close() { return drain.promise; }};
   }};
   const owner = openTaskSelection(config);
   const choose = (instance, source, sessionId) => {
@@ -234,7 +302,9 @@ test('persisted source choice survives reopen and switches only after old reader
   assert.deepEqual(history, ['dsh']);
   assert.equal(jobs[0].extended, true);
   assert.throws(() => owner.select(dsh), /task_source_conflict/);
+  assert.deepEqual(owner.view().playback, {action: 2, phase: 'accepted'});
   owner.select(choose(owner, 'codex', 'two'));
+  assert.equal(owner.view().playback, undefined);
   jobs[0].onSample({sessionId: 'one', state: 'success'});
   assert.equal(owner.view().state, null);
   assert.deepEqual(history, ['dsh']);
@@ -268,4 +338,78 @@ test('persisted source choice survives reopen and switches only after old reader
   restored.select(choose(restored, 'off', ''));
   assert.equal(JSON.parse(readFileSync(configPath)).schema, 1);
   await restored.close();
+});
+
+test('trigger choices survive restart per source, preserve hidden phases and reject stale edits', async t => {
+  const directory = mkdtempSync('/tmp/hub-triggers-');
+  t.after(() => rmSync(directory, {recursive: true, force: true}));
+  const readers = {codex: () => ({}), dsh: () => ({})};
+  let starts = 0, updates = [];
+  const options = {directory, defaults: {source: 'dsh', sessionId: 'first'}, readers,
+    aggregateReaders: readers, codexHook: true, start(reader, id, config) {
+      starts++;
+      updates.push(config.disabled);
+      return {done: new Promise(() => {}), close() {}, setTriggers(list) { updates.push(list); }};
+    }};
+  let owner = openTaskSelection(options);
+  const choose = (source, scope) => owner.select({instance: owner.view().instance, revision: owner.view().revision,
+    source, scope, sessionId: scope === 'all' ? '' : 'first'});
+  const request = disabled => ({instance: owner.view().instance, revision: owner.view().revision,
+    triggerRevision: owner.view().triggers.revision, disabled});
+  await new Promise(resolve => setImmediate(resolve));
+  const all = owner.view().triggers.available;
+  const stale = request([]);
+  assert.deepEqual(owner.setTriggers(request(all)).triggers.disabled, all);
+  assert.equal(starts, 1);
+  assert.deepEqual(updates.at(-1), all);
+  assert.throws(() => owner.setTriggers(stale), /conflict/);
+  choose('dsh', 'all');
+  assert.deepEqual(owner.view().triggers.available, all);
+  owner.setTriggers(request(['success', 'error']));
+  choose('codex', 'single');
+  assert.deepEqual(owner.view().triggers, {revision: owner.view().triggers.revision, available: ['thinking', 'working', 'result'], disabled: []});
+  owner.setTriggers(request(['thinking']));
+  choose('dsh', 'single');
+  assert.deepEqual(owner.view().triggers.disabled, ['success', 'error']);
+  await owner.close();
+  owner = openTaskSelection(options);
+  assert.deepEqual(owner.view().triggers.disabled, ['success', 'error']);
+  choose('codex', 'all');
+  assert.deepEqual(owner.view().triggers.disabled, ['thinking']);
+  assert.equal(statSync(join(directory, 'task-triggers.json')).mode & 0o777, 0o600);
+  await owner.close();
+});
+
+test('custom animation mapping requires device proof, preserves hidden choices and survives an offline restart', async t => {
+  const directory = mkdtempSync('/tmp/hub-motion-choice-');
+  t.after(() => rmSync(directory, {recursive: true, force: true}));
+  let confirmed = [2, 41];
+  const readers = {dsh: () => ({}), pet: () => ({})};
+  const options = {directory, defaults: {source: 'dsh', sessionId: 'one'}, readers, aggregateReaders: readers,
+    lan: {actionTarget: () => ({confirmedActions: () => confirmed})},
+    start: () => ({done: new Promise(() => {}), close() {}, setActions() {}})};
+  let owner = openTaskSelection(options);
+  const request = mapping => ({instance: owner.view().instance, revision: owner.view().revision,
+    actionRevision: owner.view().actions.revision, mapping});
+  const choose = (source, scope) => owner.select({instance: owner.view().instance, revision: owner.view().revision,
+    source, scope, sessionId: scope === 'all' ? '' : 'one'});
+  const stale = request({});
+  for (const id of [4, 83, '2']) assert.throws(() => owner.setActions(request({thinking: id})), /invalid/);
+  assert.throws(() => owner.setActions(request({thinking: 43})), /conflict/);
+  owner.setActions(request({success: 2, thinking: 41}));
+  assert.throws(() => owner.setActions(stale), /conflict/);
+  choose('dsh', 'all');
+  assert.deepEqual(owner.view().actions.mapping, {thinking: 41, success: 2});
+  confirmed = [];
+  owner.setActions(request({thinking: 41, success: 2}));
+  choose('pet', 'single');
+  assert.deepEqual(owner.view().actions.mapping, {});
+  choose('dsh', 'single');
+  await owner.close();
+  owner = openTaskSelection(options);
+  assert.deepEqual(owner.view().actions.mapping, {thinking: 41, success: 2});
+  assert.deepEqual(owner.view().actions.confirmed, []);
+  assert.equal(statSync(join(directory, 'task-actions.json')).mode & 0o777, 0o600);
+  owner.setActions(request({}));
+  await owner.close();
 });

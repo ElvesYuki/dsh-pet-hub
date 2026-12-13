@@ -1,14 +1,16 @@
 import {cxx, firmwareMain, hasCppPeer} from './fixtures/firmware.mjs';
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
-import {createHash, generateKeyPairSync} from 'node:crypto';
-import {mkdtempSync, rmSync} from 'node:fs';
+import {createHash, generateKeyPairSync, sign} from 'node:crypto';
+import {mkdtempSync, rmSync, writeFileSync, mkdirSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'node:test';
 import {registerEnrollmentRoutes} from '../apps/dsh-plugin/enrollment-routes.mjs';
 import {decodePbp1Frame, encodePbp1Frame} from '../packages/core/native400-pbp1-wire.mjs';
 import {createEnrollmentCoordinator} from '../packages/runtime/device-enrollment-owner.mjs';
+import {usbStatus3Reply} from './fixtures/device-status-fixture.mjs';
+import {openDesktopFirmware} from '../packages/runtime/desktop-firmware.mjs';
 import {createBootSerial} from '../packages/runtime/device-enrollment-serial.mjs';
 import {decodeNetworkBody, decodeNetworkReply, decodeWifiProfilesReply, encodeNetworkLine} from '../packages/runtime/usb-wifi-settings.mjs';
 import {desktopUsbOpener} from '../packages/runtime/desktop-usb-ownership.mjs';
@@ -96,7 +98,7 @@ test('Wi-Fi list receipts enforce correlation, raw identities and operation-spec
   assert.equal(decodeWifiProfilesReply(line('saved mode=online link=off active=- profiles=66'), '012345ab', 'set', settings), null);
 });
 
-function fixture(t) {
+function fixture(t, options = {}) {
   const {publicKey} = generateKeyPairSync('ec', {namedCurve: 'prime256v1'});
   const {x, y} = publicKey.export({format: 'jwk'});
   const key = {ref: 'fixture', publicKey: Buffer.concat([Buffer.from([4]), Buffer.from(x, 'base64url'),
@@ -126,6 +128,7 @@ function fixture(t) {
       proof.set(frame.body.subarray(28, 60), 100);
       return reply('vp8-binding-proof-result', proof);
     }
+    if (f.otaReply) return f.otaReply(line);
     if (line === 'STATUS2\n') {
       f.calls.push('STATUS2');
       return `@VP8_OTA STATUS busy=0 selected=0 slot=ota_0 version=${version}\n`;
@@ -205,7 +208,7 @@ function fixture(t) {
   const usbIdentity = '42/11:22:33:44';
   const openSession = createBootSerial({port: '/dev/cu.usbmodemFixture', usbIdentity, timeoutMs: 140},
     {openTty, identify: () => usbIdentity, inspect: () => node});
-  const owner = createEnrollmentCoordinator({openSession, networkAllowed: () => f.allowed, keys: {lookup: () => f.key, prepare: assert.fail},
+  const owner = createEnrollmentCoordinator({...options, openSession, networkAllowed: () => f.allowed, keys: {lookup: () => f.key, prepare: assert.fail},
     store: {read: () => ({revision: f.revision, record: {phase: f.phase, target, keyRef: key.ref}}), commit: assert.fail}});
   const routes = new Map();
   const close = registerEnrollmentRoutes({connection: {fetch: {register(route) {
@@ -224,7 +227,7 @@ function fixture(t) {
     operation === 'set' ? secret : undefined), overrides)).json();
   const sendJson = (route, input, overrides = {}) => routes.get(prefix + route).fetch(new Request(url(route), {method: 'POST',
     headers: {...headers, 'Content-Type': 'application/json'}, body: JSON.stringify(input), ...overrides}));
-  return Object.assign(f, {routes, close, openTty, owner, send, network, selector, sendJson});
+  return Object.assign(f, {routes, close, openTty, owner, target, send, network, selector, sendJson});
 }
 
 test('Connection authorizes and bounds bytes; fresh proof, queries and mutations use one exclusive USB session', async t => {
@@ -392,4 +395,82 @@ test('weather search capacity is bounded and teardown waits for the cancelled lo
     await closing;
     assert.equal(f.opens, 0);
   } finally { release.resolve(); }
+});
+
+test('authorized LAN settings work without a USB session and require readback after lost commit', async t => {
+  let handled = 0;
+  const target = async op => {
+    handled++;
+    return op.endsWith('-info') ? {status: 'ok', configured: false} : {status: 'unknown'};
+  };
+  const f = fixture(t, {settingTarget: () => target});
+  const send = (route, op, fields) => f.sendJson(route, {...f.selector(op), ...fields});
+  const coords = {latitudeE4: 1, longitudeE4: 2};
+  f.authorized = false;
+  assert.equal((await send('weather', 'set', coords)).status, 401);
+  f.authorized = true;
+  assert.equal((await send('clock', 'set', {timeHost: 'ok.test', utcMinutes: 900})).status, 400);
+  assert.equal((await send('clock', 'info', {password: 'rejected'})).status, 400);
+  assert.equal(handled, 0);
+  assert.equal((await (await send('weather', 'set', coords)).json()).status, 'state_changed');
+  assert.equal((await (await send('weather', 'info')).json()).status, 'ok');
+  assert.equal((await (await send('weather', 'set', coords)).json()).status, 'unknown');
+  assert.equal((await (await send('weather', 'clear')).json()).status, 'unknown');
+  assert.equal(handled, 2);
+  assert.equal((await (await send('weather', 'info')).json()).status, 'ok');
+  assert.equal((await (await send('clock', 'info')).json()).status, 'ok');
+  assert.equal(f.opens, 0);
+});
+
+test('daily signed upgrade proves binding before write and after a busy reconnect, with one OTA command',
+  {skip: process.platform !== 'darwin', timeout: 12000}, async t => {
+  const f = fixture(t);
+  const root = mkdtempSync(join(tmpdir(), 'daily-firmware-')), folder = join(root, 'firmware-release');
+  t.after(() => rmSync(root, {recursive: true, force: true}));
+  mkdirSync(folder, {mode: 0o700});
+  writeFileSync(join(root, 'tty-helper'), '', {mode: 0o700});
+  const {privateKey, publicKey} = generateKeyPairSync('ed25519');
+  const version = '0.1.48-battery-usb-pair-test', from = '0.1.47-j-battery-usb-pair-test';
+  const image = Buffer.alloc(8192);
+  image[0] = 0xe9; image[4096] = 0xe7; image[4097] = 2;
+  image.writeUInt32LE(0xabcd5432, 32); image.write(version, 48); image.write('round_pet_175c_ota', 80);
+  const sha256 = data => createHash('sha256').update(data).digest('hex');
+  const manifest = Buffer.from(JSON.stringify({schema: 2, layout: 'legacy', slotBytes: 2097152, format: 1, product: 'round-pet-175c-en-vp8', version,
+    fromVersions: [from], bytes: image.length, sha256: sha256(image)}));
+  writeFileSync(join(folder, 'firmware.bin'), image);
+  writeFileSync(join(folder, 'manifest.json'), manifest);
+  writeFileSync(join(folder, 'manifest.sig'), sign(null, manifest, privateKey));
+  writeFileSync(join(folder, 'public.pem'), publicKey.export({type: 'spki', format: 'pem'}));
+  writeFileSync(join(root, 'firmware-source.json'), JSON.stringify({schema: 1, address: '192.168.20.1',
+    ssid: 'fixture', password: '', trustKeySha256: sha256(publicKey.export({type: 'spki', format: 'der'}))}), {mode: 0o600});
+  let writes = 0, rebooted = false, busy = false;
+  f.otaReply = line => {
+    if (line.startsWith('STATUS3 ')) return usbStatus3Reply(line.trimEnd(), Buffer.concat([Buffer.from([3, rebooted ? 0 : 1, 0, (rebooted ? version : from).length, 0, 1, 2, 1, 0]), Buffer.from(rebooted ? version : from)]));
+    if (line.startsWith('OTA2 ')) { writes++; return '@VP8_OTA ACCEPTED\n@VP8_OTA SELECTED\n'; }
+    if (line === 'REBOOT2\n') { rebooted = true; return ''; }
+    assert.fail('Unexpected maintenance request');
+  };
+  const identity = '42/11:22:33:44';
+  const owner = await openDesktopFirmware({root, peer: {port: '/dev/cu.usbmodemFixture', usbIdentity: identity},
+    store: {read: () => ({revision: '1', record: {phase: 'bound', target: f.target, keyRef: f.key.ref}})},
+    allowed: () => true, keychain: {lookup: () => f.key}, openTty: options => {
+      if (rebooted && !busy) { busy = true; throw Object.assign(Error('occupied'), {code: 'EBUSY'}); }
+      return f.openTty(options);
+    }}, {identifyUsb: () => identity, listen: (server, _, ready) => server.listen(0, '127.0.0.1', ready), reconnectMs: 3000});
+  t.after(() => owner.close());
+  async function run(operation, terminal) {
+    const {instanceId, update} = owner.status();
+    owner.command({instanceId, revision: update.revision, operation});
+    const deadline = Date.now() + 5000;
+    while (owner.status().update.phase !== terminal) {
+      assert.ok(Date.now() < deadline, JSON.stringify(owner.status()));
+      await new Promise(resolve => setTimeout(resolve, 15));
+    }
+  }
+  await run('query', 'ready');
+  await run('upgrade', 'upgraded');
+  assert.equal(writes, 1);
+  assert.equal(busy, true);
+  assert.equal(f.calls.filter(k => k === 'vp8-binding-proof').length, 3);
+  assert.equal(owner.status().update.ota.success, true);
 });

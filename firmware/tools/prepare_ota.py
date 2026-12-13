@@ -54,24 +54,31 @@ def partitions(table):
     raise ValueError("missing partition table MD5")
 
 
-def seed_media(asset_dir, update):
+def seed_media(asset_dir, update, *, supplemental=None, preload=PRELOAD, capacity=MEDIA):
     export = json.loads((asset_dir / "manifest.json").read_bytes())
     if (export["codec"], export["container"], export["profile"], export["width"],
         export["height"], export["fps"], export["offset"]) != ("VP8", "IVF", 1, 400, 400, 24, [33, 33]):
         raise ValueError("export profile")
     rows = {row["id"]: row for row in export["samples"]}
-    if len(rows) != len(export["samples"]) or len(set(PRELOAD)) != len(PRELOAD) or not set(PRELOAD) <= rows.keys():
+    if supplemental is not None:
+        extra = json.loads((supplemental / "manifest.json").read_bytes())["samples"]
+        if set(rows) & {row["id"] for row in extra}:
+            raise ValueError("overlapping action libraries")
+        rows.update((row["id"], row) for row in extra)
+    else:
+        extra = []
+    if len(rows) != len(export["samples"]) + len(extra) or len(set(preload)) != len(preload) or not set(preload) <= rows.keys():
         raise ValueError("duplicate or missing seed action")
     latest = next(row for row in json.loads((update / "manifest.json").read_bytes())["samples"] if row["id"] == 1)
-    image = bytearray(b"\xff" * MEDIA)
+    image = bytearray(b"\xff" * capacity)
     directory = bytearray(32 + 128 * 56)
-    struct.pack_into("<8sII", directory, 0, b"RPVP8RT1", 1, len(PRELOAD))
+    struct.pack_into("<8sII", directory, 0, b"RPVP8RT1", 1, len(preload))
     position = 2 * ROOT
     catalog = []
-    for index, action in enumerate(PRELOAD):
+    for index, action in enumerate(preload):
         old = rows[action]
         row = old if action != 1 else latest
-        path = asset_dir if action != 1 else update
+        path = update if action == 1 else (supplemental if row in extra else asset_dir)
         if row["file"] != f"{action}-400.ivf" or row["source_sha256"] != old["source_sha256"]:
             raise ValueError(f"seed provenance for action {action}")
         data = (path / row["file"]).read_bytes()
@@ -82,7 +89,7 @@ def seed_media(asset_dir, update):
                 not 32 < len(data) <= STAGING - SECTOR or not 2 <= frames <= 1450 or data[:32] != header):
             raise ValueError(f"seed object {action}")
         footprint = SECTOR + ((len(data) + SECTOR - 1) // SECTOR) * SECTOR
-        if position + footprint > MEDIA - STAGING:
+        if position + footprint > capacity - STAGING:
             raise ValueError(f"seed budget exceeded at action {action}")
         version = 2 if action == 1 else 1
         struct.pack_into("<6I32s", directory, 32 + index * 56, 0, action, version, position, len(data), frames, digest)
@@ -94,9 +101,9 @@ def seed_media(asset_dir, update):
     marker = b"PV8ROOT1\x35\x62\x91\x83\xf0\xa6\x54\x19"
     root = (bytes(directory) + sha(directory)).ljust(ROOT - len(marker), b"\xff") + marker
     image[:2 * ROOT] = root * 2
-    layout = {"catalog_bytes": 2 * ROOT, "staging_bytes": STAGING, "object_capacity_bytes": ACTIVE_BUDGET,
-              "object_used_bytes": position - 2 * ROOT, "object_remaining_bytes": MEDIA - STAGING - position,
-              "optional_action_ids": sorted(rows.keys() - set(PRELOAD))}
+    layout = {"catalog_bytes": 2 * ROOT, "staging_bytes": STAGING, "object_capacity_bytes": capacity - 2 * ROOT - STAGING,
+              "object_used_bytes": position - 2 * ROOT, "object_remaining_bytes": capacity - STAGING - position,
+              "optional_action_ids": sorted(rows.keys() - set(preload))}
     return image, catalog, layout
 
 

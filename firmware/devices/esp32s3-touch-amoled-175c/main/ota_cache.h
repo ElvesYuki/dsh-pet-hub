@@ -4,11 +4,26 @@
 
 namespace vp8_ota {
 using namespace vp8_cache;
+#if PET_RESOURCES
+constexpr uint32_t media_address = 0x800000, media_bytes = 24 * 1024 * 1024;
+constexpr char root_magic[] = "RPRESRT2", partition_name[] = "pet_resources";
+#else
+constexpr char root_magic[] = "RPVP8RT1", partition_name[] = "pet_vp8";
+#if PET_STORAGE_V2
+constexpr uint32_t media_address = 0x800000, media_bytes = 0x17b0000;
+#else
 constexpr uint32_t media_address = 0x600000, media_bytes = 0x1a00000;
+#endif
+#endif
 constexpr uint32_t root_bytes = 64 * 1024, object_begin = 2 * root_bytes;
 constexpr uint32_t reserve_bytes = 512 * 1024, object_capacity = reserve_bytes - sector;
 constexpr uint32_t active_budget = media_bytes - object_begin - reserve_bytes;
-constexpr unsigned max_frames = 1450, max_objects = 128;
+constexpr unsigned max_frames = 1450;
+#if PET_RESOURCES
+constexpr unsigned max_objects = 512;
+#else
+constexpr unsigned max_objects = 128;
+#endif
 constexpr size_t header_bytes = 32, record_bytes = 56;
 constexpr std::array<uint8_t, 16> root_marker{'P','V','8','R','O','O','T','1',0x35,0x62,0x91,0x83,0xf0,0xa6,0x54,0x19};
 
@@ -16,6 +31,12 @@ struct Key {
   uint32_t role{}, action{};
   bool operator==(const Key &) const = default;
 };
+
+// Animation role IDs stay 16-bit. Static type tags cannot enter the playback namespace.
+enum class Kind : uint32_t { music = 1, sound, image, icon, font, theme, data };
+constexpr uint32_t static_base = 0x10000;
+constexpr Key resource_key(Kind kind, uint32_t id) { return {static_base + uint32_t(kind), id}; }
+constexpr bool is_static(Key key) { return key.role >= static_base; }
 
 struct Object {
   Key key{};
@@ -27,9 +48,43 @@ struct Object {
 };
 
 inline bool valid(const Object &o) {
+#if PET_RESOURCES
+  if (is_static(o.key)) {
+    const auto tag = o.key.role - static_base;
+    return tag >= uint32_t(Kind::music) && tag <= uint32_t(Kind::data) &&
+           o.key.action < 65535 && o.version && o.bytes && o.bytes <= object_capacity &&
+           !o.frames && o.digest != Digest{} && (tag != uint32_t(Kind::music) || o.bytes % 67 == 0);
+  }
+#endif
   return o.key.role < 65535 && o.key.action < 65535 && o.version &&
          o.bytes > 32 && o.bytes <= object_capacity && o.frames >= 2 && o.frames <= max_frames &&
          o.digest != Digest{};
+}
+
+inline auto object_header(const Object &o) {
+  auto header = identity(o.asset());
+#if PET_RESOURCES
+  if (is_static(o.key)) {
+    std::memcpy(header.data(), "RPRESOB1", 8);
+    store32(header.data() + 16, o.key.role - static_base);
+    store32(header.data() + 20, o.version);
+  }
+#endif
+  return header;
+}
+
+inline bool valid_payload(const Object &o, std::span<const uint8_t> data) {
+#if PET_RESOURCES
+  if (is_static(o.key)) {
+    // Only IMA music is decoded here. Other types remain opaque until a consumer validates them.
+    if (o.key.role == resource_key(Kind::music, 0).role) {
+      if (data.empty() || data.size() % 67) return false;
+      for (size_t i = 2; i < data.size(); i += 67) if (data[i] > 88) return false;
+    }
+    return data.size() == o.bytes;
+  }
+#endif
+  return validate_ivf(data, o.frames);
 }
 
 struct Root {
@@ -59,10 +114,11 @@ struct Root {
 };
 
 using RootBytes = std::array<uint8_t, header_bytes + max_objects * record_bytes + Digest{}.size()>;
+static_assert(sizeof(RootBytes) + root_marker.size() <= root_bytes);
 inline bool encode_root(const Root &root, RootBytes &out) {
   if (!root.valid_layout()) return false;
   out.fill(0);
-  std::memcpy(out.data(), "RPVP8RT1", 8);
+  std::memcpy(out.data(), root_magic, 8);
   store32(out.data() + 8, root.generation);
   store32(out.data() + 12, root.count);
   for (unsigned i = 0; i < root.count; ++i) {
@@ -80,7 +136,7 @@ inline bool encode_root(const Root &root, RootBytes &out) {
 inline bool decode_root(const RootBytes &in, Root &root) {
   root.generation = root.count = 0;
   const auto digest = sha256(std::span(in).first(in.size() - Digest{}.size()));
-  if (std::memcmp(in.data(), "RPVP8RT1", 8) || !std::equal(digest.begin(), digest.end(), in.end() - digest.size()))
+  if (std::memcmp(in.data(), root_magic, 8) || !std::equal(digest.begin(), digest.end(), in.end() - digest.size()))
     return false;
   const auto count = load32(in.data() + 12);
   if (count > max_objects) return false;
@@ -113,8 +169,16 @@ class Cache {
     const uint32_t start = root_bytes * index;
     std::array<uint8_t, root_marker.size()> marker{};
     roots_[index].count = roots_[index].generation = 0;
-    return flash_.read(start + root_bytes - marker.size(), marker) && marker == root_marker &&
-           flash_.read(start, wire_) && decode_root(wire_, roots_[index]);
+    if (flash_.read(start + root_bytes - marker.size(), marker)) {
+      if (marker == root_marker) {
+        if (flash_.read(start, wire_) && decode_root(wire_, roots_[index])) return true;
+      } else if (std::all_of(marker.begin(), marker.end(), [](uint8_t v) { return v == 0xff; })) {
+        return false; // Uncommitted directory.
+      }
+    }
+    // Unknown extents must not be recycled from the older directory.
+    write_failed_ = true;
+    return false;
   }
 
   bool commit() {
@@ -152,6 +216,17 @@ class Cache {
   }
 
   static bool protected_key(Key key, Key playing) {
+    if (is_static(key)) return true;
+#if PET_STORAGE_V2
+    if (key.role == 0) {
+      switch (key.action) {
+        case 1: case 2: case 3: case 5: case 6: case 13: case 17: case 19:
+        case 25: case 36: case 39: case 41: case 42: case 43: case 44: case 49:
+        case 56: case 57: case 58: case 59: case 62: case 64: case 67: case 71:
+        case 74: case 77: case 78: case 79: case 80: case 83: case 85: return true;
+      }
+    }
+#endif
     return key == playing || key == Key{0, 0} || key == Key{0, 4};
   }
 
@@ -165,7 +240,7 @@ class Cache {
       for (unsigned j = 0; j < pending_.count; ++j) {
         const auto &o = pending_.objects[j];
         if (o.offset >= at + reserve_bytes || at >= o.offset + o.footprint()) continue;
-        if (o.key == installed || protected_key(o.key, playing)) { cost = UINT32_MAX; break; }
+        if (is_static(installed) || o.key == installed || protected_key(o.key, playing)) { cost = UINT32_MAX; break; }
         cost += o.footprint();
       }
       if (cost < best) { start = at; best = cost; }
@@ -194,6 +269,7 @@ class Cache {
     }
     pending_.count = keep;
     while (pending_.count == max_objects || used + object.footprint() > active_budget) {
+      if (is_static(object.key)) return false;
       unsigned victim = 0;
       for (; victim < pending_.count; ++victim) {
         if (!protected_key(pending_.objects[victim].key, playing)) break;
@@ -211,9 +287,9 @@ class Cache {
 public:
   explicit Cache(Flash flash) : flash_(flash) {}
   unsigned mount() {
+    write_failed_ = false;
     const bool first = read_root(0), second = read_root(1);
     mounted_ = first || second;
-    write_failed_ = false;
     active_ = second && (!first || roots_[1].generation > roots_[0].generation) ? 1 : 0;
     if (first && second && roots_[0].generation == roots_[1].generation &&
         (roots_[0].count != roots_[1].count ||
@@ -228,10 +304,10 @@ public:
     if (!valid(object) || object.offset < object_begin || object.offset % sector ||
         object.offset > media_bytes - object.footprint() || buffer.size() < object.bytes) return false;
     auto data = buffer.first(object.bytes);
-    decltype(identity(object.asset())) header{};
-    return flash_.read(object.offset, header) && header == identity(object.asset()) &&
+    decltype(object_header(object)) header{};
+    return flash_.read(object.offset, header) && header == object_header(object) &&
            flash_.read(object.offset + sector, data) && sha256(data) == object.digest &&
-           validate_ivf(data, object.frames);
+           valid_payload(object, data);
   }
   template<class Receive, class Stop>
   Result install(Object object, Key playing, std::span<uint8_t> work, std::span<uint8_t> readback,
@@ -241,8 +317,10 @@ public:
     if (write_failed_) return Result::Failed;
     if (const auto *old = find(object.key)) {
       if (object.version == old->version && object.bytes == old->bytes && object.frames == old->frames &&
-          object.digest == old->digest) return load(*old, readback) ? Result::Existing : Result::Failed;
-      if (object.version <= old->version) return Result::Invalid;
+          object.digest == old->digest) {
+        if (load(*old, readback)) return Result::Existing;
+        // Identical content can be repaired in a new extent.
+      } else if (object.version <= old->version) return Result::Invalid;
     }
     if (stop()) return Result::Cancelled;
     object.offset = free_offset(object.footprint());
@@ -261,7 +339,7 @@ public:
         return stop() ? Result::Cancelled : Result::Failed;
       at += chunk.size();
     }
-    if (!flash_.write(object.offset, identity(object.asset())) || !load(object, readback)) return Result::Failed;
+    if (!flash_.write(object.offset, object_header(object)) || !load(object, readback)) return Result::Failed;
     if (stop()) return Result::Cancelled;
     return commit() ? Result::Saved : Result::Failed;
   }

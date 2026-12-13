@@ -3,7 +3,11 @@
 #include "cache_store.h"
 
 namespace vp8_ota {
+#if PET_STORAGE_V2
+constexpr uint32_t app_bytes = 3 * 1024 * 1024;
+#else
 constexpr uint32_t app_bytes = 2 * 1024 * 1024;
+#endif
 enum class Transfer { Selected, Invalid, Cancelled, Failed };
 
 // Slot operations deliberately separate signature verification from selecting the next boot.

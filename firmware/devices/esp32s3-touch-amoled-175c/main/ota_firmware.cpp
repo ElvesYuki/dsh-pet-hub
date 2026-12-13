@@ -1,4 +1,13 @@
 #include "ota_firmware.h"
+#if PET_FEEDING
+#include "feeding.h"
+#if !PET_STORAGE_V2
+extern "C" {
+extern const uint8_t _binary_expect_meal_ivf_start[], _binary_expect_meal_ivf_end[];
+extern const uint8_t _binary_eat_meal_ivf_start[], _binary_eat_meal_ivf_end[];
+}
+#endif
+#endif
 #include "action_update.h"
 #include "ota_cache.h"
 #include "ota_idle_policy.h"
@@ -11,9 +20,14 @@
 #if VP8_VPC1_USB_PROBE || VP8_VPC1_LAN
 #include "playback_control_policy.h"
 #endif
+#if PET_AUDIO_CUES
+#include "round_audio.h"
+#endif
 #if VP8_VPC1_LAN
 #include "device_lan_discovery_wire.h"
 #include "device_tcp_server.h"
+#include "device_setting.h"
+#include "firmware_offer.h"
 #endif
 #if VP8_BATTERY_QUERY
 #include "round_battery.h"
@@ -79,7 +93,8 @@ constexpr uint32_t no_request = UINT32_MAX;
 uint32_t pack(Key key) { return key.role << 16 | key.action; }
 Key unpack(uint32_t value) { return {value >> 16, value & 0xffff}; }
 
-std::atomic<bool> pending_boot{}, serial_wave{};
+std::atomic<bool> pending_boot{}, serial_wave{}, maintenance_ready{};
+bool usb_ready{};
 std::atomic<uint32_t> play_request{no_request}, playing{no_request}, cache_revision{};
 esp_timer_handle_t boot_timer{};
 #if VP8_VPC1_USB_PROBE || VP8_VPC1_LAN
@@ -232,31 +247,46 @@ vp8_daily::Input sleep_cycle(Playback playback, vp8_daily::Input (*take_input)()
   if (!load_sleep(0)) return Input::none;
   wake_timing = {};
   puts("@VP8_SLEEP ENTER");
-  const bool entered = playback(sleep_start_index, buffer.media(), false, false);
-  auto input = take_input();
-  if (!entered) puts("@VP8_SLEEP ENTER_FAILED");
-  if (entered && input == Input::none && load_sleep(1)) {
-    puts("@VP8_SLEEP ASLEEP");
-    while (playback(sleep_loop_index, buffer.media(), false, false)) {
-      input = take_input();
-      if (input != Input::none) break;
+  bool loop_loaded = false;
+  return play_sleep_cycle([&](unsigned index, bool yield_to_task) {
+    auto clip = buffer.media();
+    bool preloaded = false;
+    if (index == sleep_loop_index && !loop_loaded) {
+      if (!load_sleep(1)) return false;
+      loop_loaded = true;
+      clip = buffer.media();
+      puts("@VP8_SLEEP ASLEEP");
+    } else if (index == sleep_end_index) {
+      clip = preloaded_wake();
+      preloaded = !clip.empty();
+      puts(clip.empty() ? "@VP8_SLEEP WAKE_SOURCE flash" : "@VP8_SLEEP WAKE_SOURCE psram");
+      if (clip.empty()) {
+        if (!load_sleep(2)) return false;
+        clip = buffer.media();
+      }
     }
-    if (input == Input::none) input = take_input();
-    if (input == Input::none) puts("@VP8_SLEEP LOOP_FAILED");
-  }
+    sleep_progress.active.store(index, std::memory_order_relaxed);
+    sleep_guard.begin(unsigned(esp_timer_get_time() / 1000));
+    const bool played = playback(index, clip, false, yield_to_task,
+                                 preloaded ? wake_buffer->object.digest : buffer.object.digest);
+    const bool in_time = sleep_guard.end(unsigned(esp_timer_get_time() / 1000));
+    const bool ok = played && in_time;
+    if (index == sleep_end_index) sleep_progress.wake_returns.fetch_add(1, std::memory_order_relaxed);
+    sleep_progress.active.store(0, std::memory_order_relaxed);
+    if (!ok) sleep_progress.failures.fetch_add(1, std::memory_order_relaxed);
+    if (!ok) {
+      if (index == sleep_start_index) puts("@VP8_SLEEP ENTER_FAILED");
+      else if (index == sleep_loop_index) puts("@VP8_SLEEP LOOP_FAILED");
+      else puts("@VP8_SLEEP WAKE_PLAY_FAILED");
+    }
+    return ok;
+  }, take_input, [](Input input) {
+    if (input == Input::wake_lift) puts("@VP8_SLEEP WAKE_LIFT");
+    if (input == Input::wake_touch) puts("@VP8_SLEEP WAKE_TOUCH");
 #if VP8_LIFT_WAKE
-  lift_wake_event.end();
+    lift_wake_event.end();
 #endif
-  if (input != Input::wake_touch && input != Input::wake_lift) return input;
-  puts(input == Input::wake_lift ? "@VP8_SLEEP WAKE_LIFT" : "@VP8_SLEEP WAKE_TOUCH");
-  auto clip = preloaded_wake();
-  puts(clip.empty() ? "@VP8_SLEEP WAKE_SOURCE flash" : "@VP8_SLEEP WAKE_SOURCE psram");
-  if (clip.empty()) {
-    if (!load_sleep(2)) return Input::none;
-    clip = buffer.media();
-  }
-  if (!playback(sleep_end_index, clip, false, false)) puts("@VP8_SLEEP WAKE_PLAY_FAILED");
-  return take_input();
+  });
 }
 #endif
 
@@ -319,6 +349,9 @@ vp8_status::Contact touch_snapshot() {
 std::atomic<uint32_t> pending_motion{};
 std::atomic<bool> motion_allowed{}, motion_retry_tilt{};
 vp8_daily::MotionGesture motion_gesture;
+std::atomic<bool> sampling_spinner{};
+vp8_daily::SpinnerMotion spinner_fifo[8];
+unsigned spinner_head{}, spinner_tail{};
 #if VP8_LIFT_WAKE
 vp8_daily::LiftWake lift_detector;
 #endif
@@ -353,7 +386,7 @@ void poll_motion(bool busy, int64_t now) {
     return;
   }
 #if VP8_LOCAL_MOTION
-  motion_due = now + 40000;
+  motion_due = now + (sampling_spinner.load() ? 20000 : 40000);
 #else
   motion_due = now + 100000;
 #endif
@@ -361,6 +394,13 @@ void poll_motion(bool busy, int64_t now) {
   if (sample) {
     portENTER_CRITICAL(&status_snapshot_lock);
     motion_status = {sample, now};
+#if VP8_LOCAL_MOTION
+    if (sampling_spinner.load()) {
+      const auto &a=sample->acceleration_mg;
+      spinner_fifo[spinner_head++ % 8]={now,a[0],a[1],a[2],sample->rotation_mdps[2]};
+      if (spinner_head-spinner_tail>8) ++spinner_tail;
+    }
+#endif
     portEXIT_CRITICAL(&status_snapshot_lock);
   }
 #if VP8_LOCAL_MOTION
@@ -534,7 +574,7 @@ bool save_desktop_weather(vp8_daily::WeatherSelection setting) {
   return saved;
 }
 
-bool save_desktop_profiles(const DesktopNetworks &next) {
+bool save_desktop_profiles(const DesktopNetworks &next, bool reconnect = true) {
   nvs_handle_t handle;
   if (nvs_open(desktop_namespace, NVS_READWRITE, &handle) != ESP_OK) return false;
   const auto result = nvs_set_blob(handle, desktop_profiles_key, &next, sizeof(next));
@@ -549,7 +589,7 @@ bool save_desktop_profiles(const DesktopNetworks &next) {
         std::strcmp(a.weather_host, b.weather_host);
     scrub(&desktop_network, sizeof(desktop_network));
     desktop_network = next;
-    desktop_reconfigure = true;
+    desktop_reconfigure |= reconnect;
     desktop_clock_reconfigure |= clock_changed;
     portENTER_CRITICAL(&desktop_lock);
     if (clock_changed) desktop_cache.clear_network();
@@ -690,7 +730,7 @@ void init_pairing() {
 
 void poll_pairing() {
   if (!pairing) return;
-  const bool connected = usb_serial_jtag_is_connected();
+  const bool connected = (usb_ready && usb_serial_jtag_is_connected());
   if (connected) {
     pairing->tick(esp_timer_get_time(), drawn_prompt.load(), round_boot_key_pressed(), !running && !reboot_ready);
   } else if (pairing_link) {
@@ -819,10 +859,125 @@ vp8_status::Status device_status_snapshot() {
 }
 
 #if VP8_VPC1_LAN
+#if VP8_DESKTOP_INTERNET
+using vp8_lan::FirmwareJob;
+using vp8_lan::FirmwareState;
+enum class FirmwareSource { legacy, network, usb };
+FirmwareSource firmware_source = FirmwareSource::legacy;
+FirmwareJob firmware_job{};
+FirmwareState firmware_state = FirmwareState::no_job;
+std::array<char, 33> usb_job_text{};
+std::span<uint8_t> usb_chunk{};
+uint32_t usb_offset{};
+bool usb_received{};
+
+bool update_power_ready() {
+  const auto battery = device_status_snapshot().battery;
+  return battery && (battery->usb || (battery->present && battery->percent >= 20 && battery->percent <= 100));
+}
+
+FirmwareState start_firmware(FirmwareJob job, uint32_t size, const Digest &digest, std::optional<Endpoint> endpoint) {
+  if (job == firmware_job) return firmware_state;
+  if (running || reboot_ready || checking() || !pairing || !pairing->record() || !pairing->record()->bound() ||
+      pairing->prompt()) return FirmwareState::busy;
+  if (!update_power_ready()) return FirmwareState::low_power;
+  if (endpoint && (!desktop_station || desktop_reconfigure || station_fault || !desktop_station->ready() ||
+                   !on_link(desktop_station->netif(), *endpoint))) return FirmwareState::network_failed;
+  request = {};
+  request.firmware = true;
+  request.object.bytes = size;
+  request.object.digest = digest;
+  if (endpoint) request.endpoint = *endpoint;
+  firmware_source = endpoint ? FirmwareSource::network : FirmwareSource::usb;
+  firmware_job = job;
+  firmware_state = FirmwareState::running;
+  usb_offset = 0;
+  cancelled = false;
+  running = true;
+  return firmware_state;
+}
+
+vp8_lan::Setting handle_firmware(const vp8_lan::Setting &p) {
+  const auto id = vp8_lan::firmware_job(p);
+  auto result = firmware_job == id ? firmware_state : FirmwareState::no_job;
+  if (p[4] == 6) {
+    Digest digest{};
+    std::copy_n(p.begin() + 36, digest.size(), digest.begin());
+    Endpoint endpoint{};
+    std::copy_n(p.begin() + 24, 4, endpoint.ip.begin());
+    endpoint.port = vp8_lan::u16(p.data() + 28);
+    result = start_firmware(id, vp8_lan::u32(p.data() + 32), digest, endpoint);
+  }
+  return vp8_lan::firmware_receipt(p, result);
+}
+
+void firmware_usb_command(std::string_view line) {
+  const auto operation = token(line), id = token(line);
+  FirmwareJob job{};
+  if (!hex(id, job) || job == FirmwareJob{}) return;
+  const auto reply = [&](auto state) {
+    printf("@FW %.*s STATE %u\n", int(id.size()), id.data(), unsigned(state));
+  };
+  if (operation == "CAP" && line.empty()) {
+    printf("@FW %.*s CAP 1\n", int(id.size()), id.data());
+  } else if (operation == "INFO" && line.empty()) {
+    reply(job == firmware_job ? firmware_state : FirmwareState::no_job);
+  } else if (operation == "BEGIN") {
+    uint32_t size{};
+    Digest digest{};
+    if (!number(token(line), size) || size < 8192 || size > app_bytes || size % sector ||
+        !hex(line, digest) || digest == Digest{}) { reply(FirmwareState::rejected); return; }
+    const auto state = start_firmware(job, size, digest, {});
+    if (state == FirmwareState::running && firmware_source == FirmwareSource::usb)
+      std::copy_n(id.begin(), id.size(), usb_job_text.begin());
+    reply(state);
+  } else if (operation == "DATA" && running && firmware_source == FirmwareSource::usb &&
+             job == firmware_job && !usb_received && !usb_chunk.empty()) {
+    uint32_t offset{};
+    if (number(token(line), offset) && offset == usb_offset && hex(line, usb_chunk)) usb_received = true;
+  }
+}
+#endif
 class LanControl final : public vp8_lan::ControlPort {
  public:
   vp8_lan::Device owner{*this};
 
+#if VP8_DESKTOP_INTERNET
+  std::mutex settings_mutex;
+  std::optional<vp8_lan::Setting> pending, receipt;
+  bool firmware_capable() const override { return true; }
+  bool settings_capable() const override { return true; }
+  bool queue_setting(const vp8_lan::Setting &request) override {
+    std::lock_guard lock(settings_mutex);
+    if (!owner.accepting() || pending || receipt || !(vp8_lan::valid_setting(request) || vp8_lan::valid_firmware_offer(request))) return false;
+    pending = request;
+    return true;
+  }
+  std::optional<vp8_lan::Setting> take_setting_reply() override {
+    std::lock_guard lock(settings_mutex);
+    auto result = receipt;
+    receipt.reset();
+    return result;
+  }
+  // Only the existing maintenance worker touches desktop settings and NVS.
+  void service_setting() {
+    std::lock_guard lock(settings_mutex);
+    if (!pending) return;
+    const auto request = *pending;
+    pending.reset();
+    if (request[4] >= 6) { receipt = handle_firmware(request); return; }
+    const bool busy = running || checking() || reboot_ready || station_fault || (pairing && pairing->prompt());
+    receipt = vp8_lan::apply_setting(request, busy, desktop_storage_ready, desktop_weather_storage_ready,
+        desktop_network.internet, desktop_weather, [](const char *host, int16_t offset) {
+          auto next = desktop_network;
+          next.internet.utc_minutes = offset;
+          std::snprintf(next.internet.time_host, sizeof(next.internet.time_host), "%s", host);
+          const bool saved = save_desktop_profiles(next, false);
+          scrub(&next, sizeof(next));
+          return saved;
+        }, save_desktop_weather);
+  }
+#endif
   bool open(uint32_t session, uint64_t now) override {
     std::lock_guard lock(control_mutex);
     if (!owner.accepting()) return false;
@@ -832,8 +987,18 @@ class LanControl final : public vp8_lan::ControlPort {
   }
 
   void close() override {
+#if VP8_DESKTOP_INTERNET
+    {
+      std::lock_guard lock(settings_mutex);
+      pending.reset();
+      receipt.reset();
+    }
+#endif
     std::lock_guard lock(control_mutex);
     control_playback.control().close();
+#if PET_AUDIO_CUES
+    round_audio::disconnect();
+#endif
     control_connected.store(false, std::memory_order_relaxed);
   }
 
@@ -961,7 +1126,7 @@ void receive_control_probe(std::string_view line) {
 void poll_control_probe() {
   if (!control_connected.load(std::memory_order_relaxed)) return;
   const auto now = esp_timer_get_time();
-  if (usb_serial_jtag_is_connected()) control_usb_lost = 0;
+  if ((usb_ready && usb_serial_jtag_is_connected())) control_usb_lost = 0;
   else if (!control_usb_lost) control_usb_lost = now;
   std::optional<vp8_control::Message> reply;
   {
@@ -1141,7 +1306,7 @@ void desktop_weather_command(std::string_view line) {
 }
 #endif
 
-bool parse(std::string_view input, bool firmware) {
+bool parse(std::string_view input, bool firmware, bool resource) {
   request = {};
   request.firmware = firmware;
   const auto address = token(input);
@@ -1149,7 +1314,11 @@ bool parse(std::string_view input, bool firmware) {
   auto &o = request.object;
   if (!endpoint(address, port, request.endpoint)) return false;
   if (!firmware && (!number(token(input), o.key.role) || !number(token(input), o.key.action) ||
-                    !number(token(input), o.version) || !number(token(input), o.frames))) return false;
+                    !number(token(input), o.version) || (!resource && !number(token(input), o.frames)))) return false;
+  if (resource) {
+    if (o.key.role < 1 || o.key.role > uint32_t(Kind::data)) return false;
+    o.key = resource_key(Kind(o.key.role), o.key.action);
+  } else if (is_static(o.key)) return false;
   if (!number(token(input), o.bytes) || !hex(token(input), o.digest)) return false;
   if (firmware ? (!o.bytes || o.bytes > app_bytes || o.bytes % sector || o.digest == Digest{}) : !valid(o))
     return false;
@@ -1159,7 +1328,13 @@ bool parse(std::string_view input, bool firmware) {
          input.empty() && valid(wifi);
 }
 
+#if VP8_SLEEP_WAKE
+std::mutex perf_mutex;
+std::array<vp8_daily::FrameSummary, 3> perf{};
+#endif
+
 void input() {
+  if (!usb_ready) return;
   uint8_t bytes[64]{};
   const int size = usb_serial_jtag_read_bytes(bytes, sizeof(bytes), 0);
   for (int i = 0; i < size; ++i) commands.push(bytes[i], [](std::string_view line) {
@@ -1174,6 +1349,72 @@ void input() {
           printf("%.*s\n", int(reply.size()), reply.data());
         })) return;
     const auto name = token(line);
+#if VP8_SLEEP_WAKE
+    if ((name == "SLEEP4" || name == "SLEEP5") && (line == "ENTER" || line == "LOOP" || line == "WAKE")) {
+      const unsigned slot = line == "ENTER" ? 0 : line == "LOOP" ? 1 : 2;
+      vp8_daily::FrameSummary f;
+      {
+        std::lock_guard lock(perf_mutex);
+        f = perf[slot];
+      }
+      if (name == "SLEEP5") {
+        const auto &p = f.peak;
+        printf("@VP8_SLEEP5 stage=%u frames=%u frame=%u gap=%u decode=%u convert=%u prepare=%u "
+               "present=%u wait=%u input=%u poll_frame=%u cancel_input=%u\n",
+               vp8_daily::sleep_start_index + slot, f.frames, p.frame, f.maximum, p.decode, p.convert,
+               p.prepare, p.present, p.wait, p.input, p.poll_frame, p.cancel_input);
+        return;
+      }
+      printf("@VP8_SLEEP4 stage=%u frames=%u span_us=%lld ramp_gaps=%u ramp_us=%lld "
+             "p50=%u p95=%u max=%u over2=%u poll_max=%lld decode_avg=%u convert_avg=%u present_avg=%u cancel=%u\n",
+             vp8_daily::sleep_start_index + slot, f.frames, f.span, f.ramp_gaps, f.ramp_span,
+             f.p50, f.p95, f.maximum, f.long_gaps, f.poll_max, f.decode_avg, f.convert_avg,
+             f.present_avg, f.cancelled);
+      return;
+    }
+    if (name == "SLEEP3" && line == "INFO") {
+      const auto &p = vp8_daily::sleep_progress;
+      printf("@VP8_SLEEP3 enter_frames=%u wake_frames=%u wake_returns=%u\n",
+             p.entered_frames.load(), p.wake_frames.load(), p.wake_returns.load());
+      return;
+    }
+    if (name == "SLEEP2" && line == "INFO") {
+      const auto &guard = vp8_daily::sleep_guard;
+      const auto value = guard.snapshot();
+      printf("@VP8_SLEEP2 step=%u elapsed_ms=%u timeouts=%u last=%u\n",
+             guard.phase(value), guard.age(value, unsigned(esp_timer_get_time() / 1000)),
+             guard.timeouts.load(), guard.last.load());
+      return;
+    }
+    if (name == "SLEEP1" && line == "INFO") {
+      const auto &p = vp8_daily::sleep_progress;
+      printf("@VP8_SLEEP1 stage=%u polls=%u decoded=%u displayed=%u failures=%u\n",
+             p.active.load(), p.polls.load(), p.decoded.load(), p.displayed.load(), p.failures.load());
+      return;
+    }
+#endif
+#if PET_AUDIO_CUES
+    if (name == "SOUND") {
+      if (line == "OFF") {
+        puts(round_audio::set_enabled(false) ? "@AUDIO MUTED" : "@AUDIO UNAVAILABLE");
+      } else if (line == "ON") {
+        if (running || reboot_ready || checking() || (pairing && pairing->prompt())) puts("@AUDIO BUSY");
+        else puts(round_audio::set_enabled(true) ? "@AUDIO ENABLED" : "@AUDIO UNAVAILABLE");
+      } else if (line == "COMPARE") {
+        const bool ready = !running && !reboot_ready && !checking() && !(pairing && pairing->prompt());
+        puts(ready && round_audio::arm_voice_comparison() ? "@AUDIO COMPARE ARMED" : "@AUDIO BUSY");
+      } else if (line == "PREVIEW") {
+        if (!round_audio::enabled()) puts("@AUDIO MUTED");
+        else puts(round_audio::button() ? "@AUDIO QUEUED" : "@AUDIO BUSY");
+      } else if (line == "LEVEL") {
+        if (!round_audio::available()) puts("@AUDIO UNAVAILABLE");
+        else printf("@AUDIO LEVEL %d\n", round_audio::volume_level());
+      } else if (line == "STATUS") {
+        puts(!round_audio::available() ? "@AUDIO UNAVAILABLE" : round_audio::enabled() ? "@AUDIO ENABLED" : "@AUDIO MUTED");
+      } else puts("@AUDIO INVALID");
+      return;
+    }
+#endif
 #if VP8_BOOT_PAIRING && VP8_USB_ENROLL
     if (name == "BINDKEY") {
       if (!pairing || !pairing_link) return;
@@ -1245,6 +1486,9 @@ void input() {
       return;
     }
 #endif
+#if VP8_VPC1_LAN && VP8_DESKTOP_INTERNET
+    if (name == "FW") { firmware_usb_command(line); return; }
+#endif
     if (name == "WAVE" && line.empty()) serial_wave.store(true);
     if (name == "PLAY2") {
       Key key{};
@@ -1257,13 +1501,18 @@ void input() {
       vTaskDelay(pdMS_TO_TICKS(100));
       esp_restart();
     }
-    if (name == "OTA2" || name == "MEDIA2") {
+#if PET_RESOURCES
+    const bool resource = name == "RESOURCE1";
+#else
+    constexpr bool resource = false;
+#endif
+    if (name == "OTA2" || name == "MEDIA2" || resource) {
       if (station_fault) puts("@VP8_OTA WIFI_CLEANUP_FAILED");
 #if VP8_BOOT_PAIRING
       else if (pairing && pairing->prompt()) puts("@VP8_OTA BUSY");
 #endif
       else if (running || reboot_ready) puts("@VP8_OTA BUSY");
-      else if (parse(line, name == "OTA2")) {
+      else if (parse(line, name == "OTA2", resource)) {
 #if VP8_BOOT_PAIRING
         if (pairing) pairing->disconnect();
 #endif
@@ -1317,7 +1566,8 @@ public:
     const auto [a, b, c, d] = job.endpoint.ip;
     char get[160];
     const int size = snprintf(get, sizeof(get), "GET /%s HTTP/1.1\r\nHost: %u.%u.%u.%u:%u\r\n"
-      "Connection: close\r\nAccept-Encoding: identity\r\n\r\n", job.firmware ? "firmware.bin" : "asset.ivf",
+      "Connection: close\r\nAccept-Encoding: identity\r\n\r\n", job.firmware ? "firmware.bin" :
+      is_static(job.object.key) ? "resource.bin" : "asset.ivf",
       unsigned(a), unsigned(b), unsigned(c), unsigned(d), unsigned(job.endpoint.port));
     if (size <= 0 || size_t(size) >= sizeof(get) || !exact(size, [&](size_t at, size_t n) {
           return ops_.write(fd_, reinterpret_cast<const uint8_t *>(get) + at, n);
@@ -1335,7 +1585,7 @@ public:
 bool app_slot(const esp_partition_t *p) {
   return p && p->size == app_bytes && !p->readonly && !p->encrypted &&
     ((p->subtype == ESP_PARTITION_SUBTYPE_APP_OTA_0 && p->address == 0x200000) ||
-     (p->subtype == ESP_PARTITION_SUBTYPE_APP_OTA_1 && p->address == 0x400000));
+     (p->subtype == ESP_PARTITION_SUBTYPE_APP_OTA_1 && p->address == 0x200000 + app_bytes));
 }
 
 struct Slot {
@@ -1361,23 +1611,46 @@ struct Slot {
   bool select() { return esp_ota_set_boot_partition(dest) == ESP_OK; }
 };
 
+template<class Receive>
+const char *write_firmware(Receive receive, std::span<uint8_t> buffer) {
+  Slot slot;
+  bool read_failed = false;
+  const auto read = [&](std::span<uint8_t> chunk) { read_failed = !receive(chunk); return !read_failed; };
+  const auto result = transfer(slot, request.object.bytes, request.object.digest, buffer, read, stop);
+  reboot_ready = result == Transfer::Selected;
+  switch (result) {
+    case Transfer::Selected: return "SELECTED";
+    case Transfer::Cancelled: return "CANCELLED";
+    case Transfer::Invalid: return "INVALID_IMAGE";
+    default: return read_failed ? "NETWORK_FAILED" : "OTA_FAILED";
+  }
+}
+
 const char *perform(Http &http) {
   const auto receive = [&](std::span<uint8_t> bytes) { return http.read(bytes); };
-  if (request.firmware) {
-    Slot slot;
-    const auto result = transfer(slot, request.object.bytes, request.object.digest, work, receive, stop);
-    reboot_ready = result == Transfer::Selected;
-    switch (result) {
-      case Transfer::Selected: return "SELECTED";
-      case Transfer::Cancelled: return "CANCELLED";
-      case Transfer::Invalid: return "INVALID_IMAGE";
-      default: return "OTA_FAILED";
-    }
+  if (request.firmware) return write_firmware(receive, work);
+  const auto object = request.object;
+  if (!valid(object)) return "INVALID_MEDIA";
+  Buffer incoming;
+  if (!incoming.bytes) return "NO_MEMORY";
+  auto data = incoming.storage().first(object.bytes);
+  // Keep unbounded network latency out of the playback critical section.
+  for (auto remaining = data; !remaining.empty();) {
+    const auto chunk = remaining.first(std::min<size_t>(sector, remaining.size()));
+    if (!receive(chunk)) return cancelled ? "CANCELLED" : "NETWORK_FAILED";
+    remaining = remaining.subspan(chunk.size());
   }
+  if (sha256(data) != object.digest || !valid_payload(object, data)) return "INVALID_MEDIA";
   Buffer readback;
   if (!readback.bytes) return "NO_MEMORY";
+  const auto staged = [&](std::span<uint8_t> chunk) {
+    if (chunk.size() > data.size()) return false;
+    std::copy_n(data.data(), chunk.size(), chunk.data());
+    data = data.subspan(chunk.size());
+    return true;
+  };
   std::lock_guard lock(cache_mutex);
-  const auto result = cache->install(request.object, unpack(playing.load()), work, readback.storage(), receive, stop);
+  const auto result = cache->install(object, unpack(playing.load()), work, readback.storage(), staged, stop);
   switch (result) {
     case Result::Saved: cache_revision.fetch_add(1); return "MEDIA_SAVED";
     case Result::Existing: return "MEDIA_EXISTING";
@@ -1420,6 +1693,10 @@ bool release_desktop_station() {
 void desktop_network_tick() {
   if (station_fault || running || reboot_ready || checking()) return;
   const auto now = esp_timer_get_time();
+  if (desktop_clock_reconfigure && !desktop_reconfigure) {
+    if (!vp8_daily::internet_pause(true)) return;
+    desktop_clock_reconfigure = false;
+  }
   if (desktop_reconfigure) {
     if (!vp8_daily::internet_pause(desktop_clock_reconfigure)) return;
     desktop_reconfigure = false;
@@ -1460,6 +1737,23 @@ void desktop_network_tick() {
 #endif
 
 const char *maintenance() {
+#if VP8_VPC1_LAN && VP8_DESKTOP_INTERNET
+  if (firmware_source == FirmwareSource::network)
+    return desktop_station ? maintenance_on(*desktop_station, desktop_station->ready()) : "NETWORK_FAILED";
+  if (firmware_source == FirmwareSource::usb) {
+    std::array<uint8_t, 144> buffer{};
+    return write_firmware([](std::span<uint8_t> bytes) {
+      usb_chunk = bytes;
+      usb_received = false;
+      printf("@FW %s NEXT %lu\n", usb_job_text.data(), static_cast<unsigned long>(usb_offset));
+      const auto deadline = esp_timer_get_time() + 8'000'000;
+      while (!usb_received && !stop() && esp_timer_get_time() < deadline) vTaskDelay(1);
+      usb_chunk = {};
+      if (usb_received) usb_offset += bytes.size();
+      return usb_received;
+    }, buffer);
+  }
+#endif
 #if VP8_DESKTOP_INTERNET
   if (!desktop_online_mode.load(std::memory_order_relaxed)) {
     scrub(&request.wifi, sizeof(request.wifi));
@@ -1494,7 +1788,12 @@ const char *maintenance() {
 }
 
 void worker(void *) {
+  maintenance_ready.store(true);
+  while (checking()) vTaskDelay(1);
   for (;;) {
+#if VP8_SLEEP_WAKE
+    vp8_daily::sleep_guard.poll(unsigned(esp_timer_get_time() / 1000));
+#endif
 #if VP8_DESKTOP_INTERNET
     if (!running && !reboot_ready && !checking()) apply_desktop_mode_toggle();
 #endif
@@ -1502,6 +1801,9 @@ void worker(void *) {
     poll_pairing();
 #endif
     input();
+#if VP8_VPC1_LAN && VP8_DESKTOP_INTERNET
+    lan_control.service_setting();
+#endif
 #if VP8_FOCUS_MENU
     poll_menu_key(!running && !reboot_ready && !(pairing && pairing->prompt()));
 #endif
@@ -1522,6 +1824,18 @@ void worker(void *) {
       poll_menu_key(false, true);
 #endif
       running = false;
+#if VP8_VPC1_LAN && VP8_DESKTOP_INTERNET
+      if (firmware_source != FirmwareSource::legacy) {
+        const std::string_view outcome = result;
+        firmware_state = reboot_ready ? FirmwareState::selected : outcome == "INVALID_IMAGE" ? FirmwareState::rejected :
+            outcome == "NETWORK_FAILED" && firmware_source == FirmwareSource::network ? FirmwareState::network_failed :
+            FirmwareState::storage_failed;
+        if (firmware_source == FirmwareSource::usb)
+          printf("@FW %s STATE %u\n", usb_job_text.data(), unsigned(firmware_state));
+        firmware_source = FirmwareSource::legacy;
+        if (reboot_ready) { vTaskDelay(pdMS_TO_TICKS(100)); esp_restart(); }
+      }
+#endif
       printf("@VP8_OTA %s\n", result);
     }
 #if VP8_BATTERY_QUERY
@@ -1554,7 +1868,7 @@ void worker(void *) {
     poll_control_probe();
 #endif
     if (!running && !reboot_ready && !checking() && !(pairing && pairing->prompt()) &&
-        usb_serial_jtag_is_connected()) {
+        (usb_ready && usb_serial_jtag_is_connected())) {
       usb_status_subscription.tick(uint64_t(esp_timer_get_time() / 1000), device_status_snapshot,
           [](std::string_view reply) { printf("%.*s\n", int(reply.size()), reply.data()); });
     }
@@ -1583,6 +1897,22 @@ bool confirm_boot() {
 } // namespace
 
 #if VP8_LOCAL_MOTION
+void spinner_sampling(bool enabled) {
+  portENTER_CRITICAL(&status_snapshot_lock);
+  spinner_tail=spinner_head;
+  sampling_spinner.store(enabled);
+  portEXIT_CRITICAL(&status_snapshot_lock);
+}
+
+vp8_daily::SpinnerMotion spinner_motion(int64_t now) {
+  vp8_daily::SpinnerMotion result{};
+  portENTER_CRITICAL(&status_snapshot_lock);
+  if (spinner_head!=spinner_tail && spinner_fifo[spinner_tail%8].at<=now)
+    result=spinner_fifo[spinner_tail++ % 8];
+  portEXIT_CRITICAL(&status_snapshot_lock);
+  return result;
+}
+
 vp8_daily::Input take_local_motion(bool eligible) {
   if (!pending_motion.load(std::memory_order_relaxed)) return vp8_daily::Input::none;
   const auto stamp = pending_motion.exchange(0, std::memory_order_relaxed);
@@ -1640,7 +1970,13 @@ void toggle_menu_network() { desktop_mode_toggle.store(true, std::memory_order_r
 #endif
 #if VP8_VPC1_USB_PROBE || VP8_VPC1_LAN
 void control_contact(bool valid, bool pressed) {
-  if (valid) control_contact_down.store(pressed, std::memory_order_relaxed);
+  // Only the input owner calls this. Expiry releases LAN arbitration, never
+  // synthesizes a gesture or alters the contact reported in the snapshot.
+  static int64_t last_valid{};
+  const auto now = esp_timer_get_time();
+  if (valid) last_valid = now;
+  if (valid || now - last_valid >= 250000)
+    control_contact_down.store(valid && pressed, std::memory_order_relaxed);
 }
 bool control_turn(bool background) {
   if (!control_connected.load(std::memory_order_relaxed) && !control_selected.load(std::memory_order_relaxed))
@@ -1662,8 +1998,11 @@ bool control_can_submit(const vp8_control::Ticket &ticket) {
 }
 void control_first_dma(const vp8_control::Ticket &ticket) {
   std::lock_guard lock(control_mutex);
-  if (!control_contact_down.load(std::memory_order_relaxed) && !visible_prompt.load())
-    control_playback.first_dma(ticket, control_now());
+  if (control_contact_down.load(std::memory_order_relaxed) || visible_prompt.load() ||
+      !control_playback.first_dma(ticket, control_now())) return;
+#if PET_AUDIO_CUES
+  round_audio::presented(ticket.role, ticket.action);
+#endif
 }
 #endif
 #if VP8_FOCUS_MENU
@@ -1685,6 +2024,12 @@ void note_sleep_activity(int64_t now) {
 void request_wake_preload(int64_t now) {
   if (sleep_clock.request_preload(now)) wake_preload_requested.store(true, std::memory_order_relaxed);
 }
+void publish_perf(unsigned stage, const vp8_daily::FrameSummary &summary) {
+  if (!vp8_daily::sleep_playback(stage)) return;
+  std::lock_guard lock(perf_mutex);
+  perf[stage - vp8_daily::sleep_start_index] = summary;
+}
+
 void note_wake_touch(int64_t now, int64_t poll_gap) {
   wake_timing.detected_us = now;
   wake_timing.poll_gap_us = poll_gap;
@@ -1732,10 +2077,10 @@ void pairing_prompt_drawn(uint32_t reference) { drawn_prompt.store(reference); }
 
 bool run(Playback playback, vp8_daily::Input (*take_input)()
 #if VP8_FOCUS_MENU
-         , void (*show_menu)(vp8_daily::FocusTimer &, vp8_daily::FocusPage)
+         , vp8_daily::FocusControl (*show_menu)(vp8_daily::FocusTimer &, vp8_daily::FocusPage, const MusicLoader &)
 #endif
          ) {
-  const auto *part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, esp_partition_subtype_t(0x42), "pet_vp8");
+  const auto *part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, esp_partition_subtype_t(0x42), partition_name);
   if (!part || part->address != media_address || part->size != media_bytes || part->encrypted || part->readonly)
     return false;
   auto *memory = heap_caps_malloc(sizeof(Cache<Flash>), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -1745,16 +2090,41 @@ bool run(Playback playback, vp8_daily::Input (*take_input)()
   if (!roots || (checking() && roots != 2)) return false;
 
   Buffer idle, wave, other;
-  if (!idle.bytes || !wave.bytes || !other.bytes || !load(idle_key, idle) || !load(wave_key, wave)) return false;
-  if (checking() && (!playback(vp8_daily::idle, idle.media(), false, false) || !confirm_boot())) return false;
+  if (!idle.bytes || !wave.bytes || !other.bytes) return false;
+  const bool assets_ready = load(idle_key, idle) && load(wave_key, wave);
+  if (!assets_ready && checking()) return false;
+#if PET_MUSIC_AB
+  std::array<std::span<const uint8_t>, 2> music{};
+  for (unsigned i = 0; i < music.size(); ++i) {
+    const auto *track = cache->find(resource_key(Kind::music, i));
+    if (!track) continue;
+    auto *bytes = static_cast<uint8_t *>(heap_caps_malloc(track->bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!bytes) continue;
+    if (cache->load(*track, {bytes, track->bytes})) music[i] = {bytes, track->bytes};
+    else heap_caps_free(bytes);
+  }
+  round_audio::start(music);
+  puts(!music[0].empty() && !music[1].empty() ? "@AUDIO MUSIC_READY" : "@AUDIO MUSIC_INCOMPLETE");
+#elif PET_RESOURCES
+  // PCM is mapped from the signed application. Leave the IMA objects for rollback.
+  if (!round_audio::music_blocks(0) || !round_audio::music_blocks(1)) return false;
+  round_audio::start();
+  puts("@AUDIO MUSIC_READY");
+#endif
+  if (checking() && !playback(vp8_daily::idle, idle.media(), false, false, idle.object.digest)) return false;
   const auto *app = esp_app_get_description();
   const auto *app_part = esp_ota_get_running_partition();
   if (!app_slot(app_part)) return false;
+  if constexpr (vp8_status::managed) {
+    const auto *other=esp_ota_get_next_update_partition(nullptr);
+    if (!app_slot(other) || other->address==app_part->address) return false;
+  }
   std::copy_n(app->version, status_version.size(), status_version.begin());
   status_version.back() = '\0';
   status_slot = app_part->subtype - ESP_PARTITION_SUBTYPE_APP_OTA_0;
 #if VP8_BOOT_PAIRING
   init_pairing();
+  if (checking() && !pairing) return false;
 #endif
 #if VP8_BATTERY_QUERY
   const auto battery_init = round_battery_init();
@@ -1770,7 +2140,10 @@ bool run(Playback playback, vp8_daily::Input (*take_input)()
   load_desktop_weather();
 #endif
 #if VP8_VPC1_LAN
-  if (!lan_control.owner.start()) puts("@VP8_VPCNET1 TASK_UNAVAILABLE");
+  if (!lan_control.owner.start()) {
+    puts("@VP8_VPCNET1 TASK_UNAVAILABLE");
+    if (checking()) return false;
+  }
   else if (pairing) lan_control.owner.restore_discovery(lan_identity(), pairing->boot());
 #endif
   constexpr unsigned worker_stack =
@@ -1780,9 +2153,31 @@ bool run(Playback playback, vp8_daily::Input (*take_input)()
       6144;
 #endif
   usb_serial_jtag_driver_config_t usb{256, 384};
-  if (usb_serial_jtag_driver_install(&usb) != ESP_OK ||
-      xTaskCreatePinnedToCore(worker, "vp8_ota", worker_stack, nullptr, 2, nullptr, 1) != pdPASS) {
+  usb_ready = usb_serial_jtag_driver_install(&usb) == ESP_OK;
+  if (!usb_ready) puts("@VP8_OTA USB_UNAVAILABLE");
+  if (xTaskCreatePinnedToCore(worker, "vp8_ota", worker_stack, nullptr, 2, nullptr, 1) != pdPASS) {
     puts("@VP8_OTA MAINTENANCE_UNAVAILABLE");
+    if (checking() || !assets_ready) return false;
+  }
+  if (checking()) {
+    const auto deadline = esp_timer_get_time() + 2000000;
+    while (!maintenance_ready.load() && esp_timer_get_time() < deadline) vTaskDelay(1);
+    if (!maintenance_ready.load() || !confirm_boot()) return false;
+  }
+  if (!assets_ready) {
+    puts("@VP8_OTA WAITING_FOR_HOT_ASSETS");
+    // Keep maintenance alive on an already confirmed application. Retry a
+    // transient read once, then only after an object has been committed.
+    uint32_t seen = cache_revision.load() - 1;
+    for (;;) {
+      const auto revision = cache_revision.load();
+      if (revision != seen) {
+        std::lock_guard lock(cache_mutex);
+        if (load(idle_key, idle) && load(wave_key, wave)) break;
+        seen = revision;
+      }
+      vTaskDelay(pdMS_TO_TICKS(250));
+    }
   }
   printf("@VP8_OTA OFFLINE roots=%u\n", roots);
   IdlePolicy policy;
@@ -1795,6 +2190,9 @@ bool run(Playback playback, vp8_daily::Input (*take_input)()
   std::optional<uint16_t> previous_surprise;
   auto power_reaction = Input::none;
 #endif
+#if PET_FEEDING
+  bool meal_requested = false;
+#endif
   auto apply_input = [&](vp8_daily::Input input) {
 #if VP8_VPC1_USB_PROBE || VP8_VPC1_LAN
     if (input == Input::control_ready) {
@@ -1803,15 +2201,25 @@ bool run(Playback playback, vp8_daily::Input (*take_input)()
     }
 #endif
 #if VP8_FOCUS_MENU
-    if (input == Input::open_menu || input == Input::open_focus) {
+    if (input == Input::open_menu || input == Input::open_focus || input == Input::open_music) {
 #if VP8_LOCAL_MOTION
       motion_allowed.store(false, std::memory_order_relaxed);
 #endif
       puts("@VP8_MENU OPEN");
-      show_menu(focus_timer, input == Input::open_focus ? vp8_daily::FocusPage::timer : vp8_daily::FocusPage::launcher);
+      [[maybe_unused]] const auto selected = show_menu(focus_timer, input == Input::open_music ?
+          vp8_daily::FocusPage::music : input == Input::open_focus ? vp8_daily::FocusPage::timer : vp8_daily::FocusPage::launcher,
+          [&other]() -> Clip {
+            // The synchronous menu owns the scratch clip until it returns.
+            std::lock_guard lock(cache_mutex);
+            if (!load({0, vp8_daily::humming_action}, other)) return {};
+            return other.media();
+          });
       note_sleep_activity(esp_timer_get_time());
       policy.idle_loops = 0;
       index = vp8_daily::idle;
+#if PET_FEEDING
+      meal_requested = selected == vp8_daily::FocusControl::meal;
+#endif
       puts("@VP8_MENU CLOSE");
       return;
     }
@@ -1858,6 +2266,34 @@ bool run(Playback playback, vp8_daily::Input (*take_input)()
   };
 #endif
   for (;;) {
+#if PET_FEEDING
+    if (meal_requested) {
+      meal_requested = false;
+      playing.store(no_request);
+      const auto next = vp8_daily::play_meal([&](unsigned stage) {
+#if PET_STORAGE_V2
+        const Key key{0, stage == vp8_daily::expect_meal_index ? 83u : 85u};
+        {
+          std::lock_guard lock(cache_mutex);
+          if (!load(key, other)) return false;
+          playing.store(pack(key));
+        }
+        const bool ok = playback(stage, other.media(), false, true, other.object.digest);
+        playing.store(no_request);
+        return ok;
+#else
+        const Clip clip = stage == vp8_daily::expect_meal_index
+            ? Clip{_binary_expect_meal_ivf_start, _binary_expect_meal_ivf_end}
+            : Clip{_binary_eat_meal_ivf_start, _binary_eat_meal_ivf_end};
+        return playback(stage, clip, false, true, {});
+#endif
+      }, take_input);
+      index = vp8_daily::idle;
+      note_sleep_activity(esp_timer_get_time());
+      if (next != Input::none) apply_input(next);
+      continue;
+    }
+#endif
 #if VP8_SLEEP_WAKE
     if ((index == vp8_daily::idle || index == IdlePolicy::choose_idle) && sleep_clock.due(esp_timer_get_time()) &&
 #if VP8_FOCUS_MENU
@@ -2012,7 +2448,7 @@ bool run(Playback playback, vp8_daily::Input (*take_input)()
 #endif
                          , std::memory_order_relaxed);
 #endif
-    const bool played = playback(index, clip->media(), false, automatic_idle);
+    const bool played = playback(index, clip->media(), false, automatic_idle, clip->object.digest);
 #if VP8_VPC1_USB_PROBE || VP8_VPC1_LAN
     control_finished();
 #endif
@@ -2020,10 +2456,17 @@ bool run(Playback playback, vp8_daily::Input (*take_input)()
       puts("@VP8_OTA PLAY_FAILED");
       if (clip != &other) {
         std::lock_guard lock(cache_mutex);
-        if (!load(clip->object.key, other, &clip->object)) return false;
-        clip->swap(other);
+        // Identical roots normally have no alternate object. A transient
+        // decoder/task allocation failure does not invalidate the hot bytes.
+        if (load(clip->object.key, other, &clip->object)) clip->swap(other);
       }
       index = vp8_daily::idle;
+      vTaskDelay(pdMS_TO_TICKS(250));
+      const auto pending = take_input();
+      if (pending != vp8_daily::Input::none) apply_input(pending);
+#if VP8_FOCUS_MENU
+      else if (take_menu_key() && !pairing_prompt()) apply_input(Input::open_menu);
+#endif
       continue;
     }
     apply_input(take_input());

@@ -1,4 +1,6 @@
 #include "device_tcp_socket.h"
+#include "device_setting.h"
+#include "firmware_offer.h"
 #include "usb_status.h"
 #include "action_update.h"
 
@@ -77,7 +79,35 @@ void subscriptions(const char *first_report) {
   assert(!control.renew_verified(24000));
 }
 
+void setting_failures() {
+  Setting request{};
+  put32(request.data(), 1);
+  request[4] = uint8_t(SettingOp::weather_set);
+  put32(request.data() + 8, 900000);
+  put32(request.data() + 12, uint32_t(-1800000));
+  assert(valid_setting(request));
+  request[7] = 1;
+  assert(!valid_setting(request));
+  request[7] = 0;
+  unsigned writes = 0;
+  const vp8_daily::InternetSettings internet{};
+  const vp8_daily::WeatherSelection weather{};
+  const auto apply = [&](bool busy, bool ready) {
+    return apply_setting(request, busy, true, ready, internet, weather,
+        [](const char *, int16_t) { return false; },
+        [&](auto) { ++writes; return false; });
+  };
+  assert(apply(true, true)[5] == uint8_t(SettingStatus::busy));
+  assert(apply(false, false)[5] == uint8_t(SettingStatus::storage_failed));
+  assert(!writes);
+  const auto failure = apply(false, true);
+  assert(writes == 1 && failure[5] == uint8_t(SettingStatus::storage_failed) && !failure[6]);
+  put32(request.data() + 8, 900001);
+  assert(!valid_setting(request));
+}
+
 void vectors(char **value) {
+  setting_failures();
   const auto check = [](const Status &status, uint32_t sequence, const char *hex) {
     std::array<uint8_t, max_status_size> encoded{};
     const auto size = encode_status(status, 1, sequence, encoded);
@@ -162,6 +192,34 @@ void vectors(char **value) {
 enum class Expiry { none, pending, claimed };
 
 struct Port final : ControlPort {
+  bool settings{}, firmware{};
+  FirmwareJob job{};
+  bool firmware_capable() const override { return firmware; }
+  bool settings_capable() const override { return settings; }
+  std::optional<Setting> settings_reply;
+  vp8_daily::InternetSettings internet{};
+  vp8_daily::WeatherSelection weather{};
+  bool queue_setting(const Setting &input) override {
+    if (settings_reply) return false;
+    if (firmware && valid_firmware_offer(input)) {
+      if (input[4] == 6) job = firmware_job(input);
+      settings_reply = firmware_receipt(input, job == firmware_job(input) ? FirmwareState::running : FirmwareState::no_job);
+      return true;
+    }
+    if (!valid_setting(input)) return false;
+    settings_reply = apply_setting(input, false, true, true, internet, weather,
+        [&](const char *host, int16_t offset) {
+          std::snprintf(internet.time_host, sizeof(internet.time_host), "%s", host);
+          internet.utc_minutes = offset;
+          return true;
+        }, [&](auto next) { weather = next; return true; });
+    return true;
+  }
+  std::optional<Setting> take_setting_reply() override {
+    const auto result = settings_reply;
+    settings_reply.reset();
+    return result;
+  }
   explicit Port(Expiry expiry) : expiry(expiry) {}
 
   const Expiry expiry;
@@ -209,6 +267,20 @@ uint64_t now_ms() { return duration_cast<milliseconds>(steady_clock::now().time_
 
 int main(int argc, char **argv) {
   assert(argc >= 2 && crypto::initialize());
+  if constexpr (vp8_status::managed) {
+    auto state=full();
+    std::array<uint8_t,vp8_status::max_size> buf{};
+    auto n=vp8_status::encode(state,buf);
+    assert(n && buf[0]==3 && buf[5]==3 && buf[6]==3 && buf[7]==3 && buf[8]==0);
+    state.imu.reset();
+    assert(vp8_status::decode(Bytes(buf).first(n))==state);
+    state=full();
+    state.version="0.3.41";
+    n=vp8_status::encode(state,buf);
+    assert(vp8_status::decode(Bytes(buf).first(n))==state);
+    buf[6]=2;
+    assert(!vp8_status::decode(Bytes(buf).first(n)));
+  }
   if (std::string_view(argv[1]) == "vectors") {
     assert(argc == 17);
     vectors(argv + 2);
@@ -241,10 +313,12 @@ int main(int argc, char **argv) {
   assert(device.import_signing(scalar.bytes));
 
   const std::string_view mode = argv[1];
-  assert(mode == "tcp" || mode == "tcp-expiry-pending" || mode == "tcp-expiry-claimed");
+  assert(mode == "tcp-firmware" || mode == "tcp-settings" || mode == "tcp" || mode == "tcp-expiry-pending" || mode == "tcp-expiry-claimed");
   const auto expiry = mode == "tcp-expiry-pending" ? Expiry::pending :
                       mode == "tcp-expiry-claimed" ? Expiry::claimed : Expiry::none;
   Port port(expiry);
+  port.firmware = mode == "tcp-firmware";
+  port.settings = port.firmware || mode == "tcp-settings";
   std::optional<Session> session(std::in_place, port);
   Socket io;
   for (int i = 0; i < std::atoi(argv[4]); ++i) {

@@ -45,6 +45,10 @@ bool verify_record(Kind kind, Bytes frame, uint32_t counter, const Digest &key);
 class ControlPort {
  public:
   virtual ~ControlPort() = default;
+  virtual bool firmware_capable() const { return false; }
+  virtual bool settings_capable() const { return false; }
+  virtual bool queue_setting(const Setting &) { return false; }
+  virtual std::optional<Setting> take_setting_reply() { return {}; }
   virtual bool open(uint32_t session, uint64_t now) = 0;
   virtual void close() = 0;
   virtual bool receive(const vp8_control::Frame &frame, uint64_t now) = 0;
@@ -83,6 +87,6 @@ class Session {
   Digest transcript_{};
   crypto::Secret to_hub_, to_device_;
   uint64_t started_{}, next_status_at_{};
-  uint32_t latest_session_{}, tx_{}, rx_{}, sent_status_{}, acked_status_{};
+  uint32_t latest_session_{}, tx_{}, rx_{}, sent_status_{}, acked_status_{}, last_setting_{};
 };
 } // namespace vp8_lan

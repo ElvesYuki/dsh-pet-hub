@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import {startTaskSource} from '../packages/runtime/desktop-task-motion.mjs';
 import {createTaskMotion, createTaskStateAggregate} from '../packages/core/task-motion.mjs';
 import {parsePetState} from '../packages/source-pet/schema.mjs';
 import {parsePetSessionState} from '../packages/source-pet/session-state.mjs';
@@ -71,6 +72,39 @@ test('aggregate motion keeps working across member changes and only a fresh grou
   assert.equal(observe(aggregate(['working']), replacement), 2);
 });
 
+test('DSH batch outcomes use only a continuous connection through discovery and settle once', () => {
+  let now = 0;
+  const aggregate = createTaskStateAggregate('group', {terminalBatches: true, now: () => now});
+  const observe = createTaskMotion('group', {extended: true});
+  const a = {}, b = {};
+  const phase = (states, target, drained = false) => observe(aggregate(states, drained), target);
+  assert.equal(phase(['success'], a, true), undefined); // No active batch.
+  assert.equal(phase(['working', 'thinking'], a), 2);
+  assert.equal(phase(['working', 'error'], a), undefined);
+  assert.equal(phase(['success'], a), undefined); // Wait for fresh discovery.
+  assert.equal(phase([], a, true), 42); // Earlier failure wins over later success.
+  assert.equal(phase([], a, true), undefined);
+  now = 5000;
+  assert.equal(aggregate([], true).state, null);
+
+  assert.equal(phase(['working'], a), 2);
+  assert.equal(phase(['working'], b), undefined); // Reconnect inside the same batch.
+  assert.equal(phase(['waiting'], b), 41);
+  assert.equal(phase(['success'], b, true), undefined);
+  assert.equal(phase(['working'], b), 2);
+  observe(undefined, b);
+  aggregate.reset();
+  assert.equal(phase(['working'], b), undefined); // New source baseline after error.
+  assert.equal(phase(['success'], b, true), undefined);
+  assert.equal(phase(['thinking'], b), 1);
+  assert.equal(phase(['success'], b, true), 3);
+  observe.setTriggers(['success']);
+  assert.equal(phase(['working'], b), 2);
+  assert.equal(phase(['success'], b, true), undefined);
+  observe.setTriggers([]);
+  assert.equal(phase([], b, true), undefined); // Enabling does not replay a settled batch.
+});
+
 test('current-connection Play never queues offline or replays on reconnect, including Presented', () => {
   let now = 0;
   const requests = [];
@@ -97,6 +131,33 @@ test('current-connection Play never queues offline or replays on reconnect, incl
   assert.equal(second.receive({...current, kind: kind.missing, value: 0}), true);
   assert.equal(owner.snapshot().lastReceipt.phase, 'missing');
   assert.equal(owner.snapshot().firstFrame, null);
+});
+
+test('task feedback follows the newest ticket and uses send-to-Presented time', () => {
+  let at = 10;
+  const packets = [];
+  const owner = createVpc1Owner({now: () => at});
+  const options = {externalHeartbeat: true, send: bytes => packets.push(decodeVpc1(bytes)), terminate() {}};
+  const link = owner.attach(1, options);
+  owner.playCurrent(0, 1, 1500);
+  at = 20;
+  owner.playCurrent(0, 2, 1500);
+  const [old, work] = packets;
+  link.receive({...old, kind: kind.accepted, value: 0});
+  link.receive({...old, kind: kind.presented, value: 1});
+  assert.deepEqual(owner.currentPlayback(), {action: 2, sequence: 2, phase: 'sent'});
+  at = 39;
+  link.receive({...work, kind: kind.accepted, value: 0});
+  assert.equal(owner.currentPlayback().phase, 'accepted');
+  assert.equal(owner.currentPlayback().firstFrameMs, undefined);
+  at = 444;
+  link.receive({...work, kind: kind.presented, value: 2});
+  assert.deepEqual(owner.currentPlayback(), {action: 2, sequence: 2, phase: 'presented', firstFrameMs: 424});
+  owner.attach(1, {...options, newBoot: true});
+  assert.equal(owner.currentPlayback(), null);
+  owner.playCurrent(0, 3, 100);
+  at += 100;
+  assert.deepEqual(owner.currentPlayback(), {action: 3, sequence: 1, phase: 'expired'});
 });
 
 test('a different native turn cannot inherit the previous turn’s celebration', () => {
@@ -149,4 +210,100 @@ test('DSH waiting, sustained result and failure play only for the current observ
   assert.equal(sample(19, 'result', 'third', reconnected), undefined);
   assert.equal(sample(19, 'result', 'third', reconnected), undefined);
   assert.equal(sample(20, 'error', 'unobserved', reconnected), undefined);
+});
+
+test('muted task phases keep terminal eligibility and do not replay on re-enable', () => {
+  let now = 0;
+  const policy = createTaskMotion('one', {extended: true, now: () => now, disabled: ['thinking', 'working']});
+  const device = {};
+  const sample = (counter, state) => policy({sessionId: 'one', counter, state, turnId: 'turn'}, device);
+  sample(0, null);
+  assert.equal(sample(1, 'thinking'), undefined);
+  assert.equal(sample(2, 'working'), undefined);
+  policy.setTriggers([]);
+  assert.equal(sample(2, 'working'), undefined);
+  assert.equal(sample(3, 'working'), undefined);
+  assert.equal(sample(4, 'result'), 2); // Same wire action, newly eligible phase.
+  policy.setTriggers(['result']);
+  policy.setTriggers([]);
+  now = 2000;
+  assert.equal(sample(4, 'result'), undefined);
+  policy.setTriggers(['working', 'result', 'thinking']);
+  assert.equal(sample(5, 'working'), undefined);
+  assert.equal(sample(6, 'success'), 3);
+  assert.equal(sample(7, 'success'), undefined);
+});
+
+test('enabling during a pending source read cannot send that old transition', async () => {
+  let pending, resume, counter = 0;
+  const sent = [], target = {play(role, action) { sent.push(action); return true; }};
+  const motion = startTaskSource({read() {
+    pending = Promise.withResolvers();
+    return pending.promise;
+  }}, 'one', {lan: {actionTarget: () => target}, disabled: ['working'], wait() {
+    resume = Promise.withResolvers();
+    return resume.promise;
+  }});
+  async function sample(state) {
+    pending.resolve({sessionId: 'one', turnId: 'turn', state, counter: ++counter});
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  async function next() {
+    resume.resolve();
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  try {
+    await sample(null);
+    await next();
+    motion.setTriggers([]);
+    await sample('working');
+    await next();
+    await sample('working');
+    assert.deepEqual(sent, []);
+    await next();
+    await sample('success');
+    assert.deepEqual(sent, [3]);
+  } finally {
+    const closed = motion.close();
+    resume?.resolve();
+    pending?.resolve(null);
+    await closed;
+  }
+});
+
+test('animation overrides preserve edges, terminal eligibility and the sustained DSH result threshold', () => {
+  let now = 0;
+  const observe = createTaskMotion('one', {extended: true, now: () => now}), target = {};
+  const sample = (counter, state, actions) => observe({counter, state, sessionId: 'one', turnId: 'turn'}, target, actions);
+  sample(0, null);
+  const mapping = {working: 1, result: 41, success: 2};
+  assert.equal(sample(1, 'thinking', mapping), 1);
+  assert.equal(sample(2, 'working', mapping), undefined);
+  assert.equal(sample(3, 'working', {}), undefined);
+  assert.equal(sample(4, 'result', mapping), 2);
+  now = 999;
+  assert.equal(sample(4, 'result', mapping), undefined);
+  now++;
+  assert.equal(sample(4, 'result', mapping), 41);
+  assert.equal(sample(5, 'success', mapping), 2);
+  assert.equal(sample(6, 'success', mapping), undefined);
+});
+
+test('a custom action uses current connection proof on each new edge and falls back after reconnect', async () => {
+  const samples = [null, 'thinking', 'working', 'working', null, 'working', null, 'working'];
+  let index = 0, target, authorized = [], actions = [];
+  const makeTarget = () => ({confirmedActions: () => authorized, play(role, id) { actions.push(id); }});
+  target = makeTarget();
+  const motion = startTaskSource({async read() { return {sessionId: 'one', counter: index, state: samples[index]}; }}, 'one', {
+    actions: {working: 41}, lan: {actionTarget: () => target}, async wait() {
+      index++;
+      if (index === 2) authorized = [41];
+      if (index === 3) motion.setActions({working: 1});
+      if (index === 4) { authorized = []; target = makeTarget(); }
+      if (index === 7) authorized = [1];
+      if (index === samples.length) void motion.close();
+    },
+  });
+  await motion.done;
+  assert.deepEqual(actions, [1, 41, 2, 1]);
 });

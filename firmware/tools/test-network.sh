@@ -26,7 +26,10 @@ cmake -S "$psa" -B "$build/psa" -DCMAKE_BUILD_TYPE=Release -DENABLE_PROGRAMS=OFF
   -DPython3_EXECUTABLE="$IDF_PYTHON_ENV_PATH/bin/python" \
   -DCMAKE_C_FLAGS="-I\"$build/compat\" -I\"$stack/include\" -I\"$psa/drivers/builtin/include\""
 cmake --build "$build/psa" -j 6
-"$host_cxx" -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined \
+build_loopback() {
+  output=$1
+  shift
+  "$host_cxx" "$@" -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined \
   -I "$main" -I "$firmware/components/protocol/include" \
   -I "$psa/include" -I "$psa/drivers/builtin/include" -I "$stack/include" "$tests/device_tcp_loopback.cpp" \
   "$main/playback_control.cpp" "$main/device_status.cpp" "$main/device_tcp_wire.cpp" "$main/device_tcp_session.cpp" \
@@ -34,5 +37,8 @@ cmake --build "$build/psa" -j 6
   "$build/psa/drivers/builtin/libbuiltin.a" "$build/psa/utilities/libutilities.a" \
   "$build/psa/extras/libextras.a" "$build/psa/platform/libplatform.a" \
   "$build/psa/drivers/p256-m/libp256-m.a" "$build/psa/drivers/everest/libeverest.a" \
-  -o "$build/device-tcp-loopback"
-node "$tests/device-network.test.mjs" "$build/device-tcp-loopback"
+  -o "$output"
+}
+build_loopback "$build/device-tcp-loopback"
+build_loopback "$build/managed-loopback" -DPET_RESOURCES=1 -DPET_STORAGE_V2=1 -DVP8_DESKTOP_INTERNET=1
+node "$tests/device-network.test.mjs" "$build/device-tcp-loopback" "$build/managed-loopback"

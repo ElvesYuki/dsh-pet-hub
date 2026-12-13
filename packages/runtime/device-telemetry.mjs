@@ -1,3 +1,4 @@
+import {layoutFields} from './device-layout.mjs';
 import {requireThat} from '../core/protocol.mjs';
 
 const probeMs = 3000, staleMs = 6000, closeMs = 9000;
@@ -37,7 +38,7 @@ function statusView(value) {
   if (battery === undefined || sensors === undefined) return;
   const {busy, selected} = value;
   if ((busy !== undefined || selected !== undefined) && (typeof busy !== 'boolean' || typeof selected !== 'boolean')) return;
-  return Object.freeze({device: Object.freeze({version: value.version, slot: value.slot,
+  return Object.freeze({device: Object.freeze({version: value.version, slot: value.slot, ...layoutFields(value),
     ...(busy === undefined ? {} : {busy, selected})}), battery, sensors});
 }
 

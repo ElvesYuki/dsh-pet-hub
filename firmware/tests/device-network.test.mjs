@@ -5,9 +5,10 @@ import {once} from 'node:events';
 import {readFileSync} from 'node:fs';
 import {createServer} from 'node:net';
 import test from 'node:test';
+import {createDeviceTcpAdapter} from '../../packages/runtime/device-tcp-session.mjs';
 import {decodeStatusV2 as decodeHubStatus} from '../../packages/runtime/device-status-wire.mjs';
 
-const [binary] = process.argv.slice(2);
+const [binary, managedBinary] = process.argv.slice(2);
 const V = Object.fromEntries(Object.entries(JSON.parse(readFileSync(new URL(
   '../../docs/protocol/vectors/device-status.json', import.meta.url
 )))).filter(([key]) => key !== 'format').map(([key, hex]) => [key, Buffer.from(hex, 'hex')]));
@@ -292,4 +293,48 @@ test('device pushes authenticated state and accepts lease acknowledgments indepe
   const [code] = await done;
   assert.equal(code, 0, errors);
   assert.match(output, /open=7 close=7 display=1/);
+});
+
+for (const mode of ['tcp-settings', 'tcp-firmware', ...(managedBinary ? ['tcp-managed'] : [])]) test('authenticated settings and negotiated OTA capability on ' + mode, {timeout: 12000}, async t => {
+  const life = new AbortController(), active = Promise.withResolvers();
+  const trust = {usbIdentity: 'fixture', signal: life.signal, revoke: () => life.abort(), assertCurrent: () => life.signal.throwIfAborted(),
+    matches: value => value.equals(V.device_hello_body.subarray(0, 88)),
+    sign: async value => sign('sha256', value, {key: privateKey(signing), dsaEncoding: 'ieee-p1363'}),
+    verifyDevice: (value, signature) => verify('sha256', value, {key: device, dsaEncoding: 'ieee-p1363'}, signature)};
+  const adapter = createDeviceTcpAdapter({trust, pushStatus: true, attach: () => ({
+    receive() { active.resolve(); return true; }, disconnect() {},
+  })});
+  const server = createServer(socket => adapter.accept(socket));
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const managed = mode === 'tcp-managed';
+  const child = spawn(managed ? managedBinary : binary, [managed ? 'tcp-firmware' : mode, String(server.address().port), signing.getPublicKey().toString('hex'), '1']);
+  t.after(async () => { child.kill(); await adapter.close(); await new Promise(resolve => server.close(resolve)); });
+  await active.promise;
+  const send = adapter.settingTarget();
+  assert.equal(typeof send, 'function');
+  const target = adapter.firmwareTarget();
+  assert.equal(Boolean(target), mode !== 'tcp-settings');
+  if (target) {
+    const offer = {job: '01'.repeat(16), address: '127.0.0.1', port: 4000, bytes: 8192, sha256: '12'.repeat(32)};
+    if (managed) {
+      const {layout,slotBytes,format,features}=target.snapshot();
+      assert.deepEqual({layout,slotBytes,format,features},{layout:'shared',slotBytes:3145728,format:3,features:0});
+      Object.assign(offer,{layout,slotBytes,format,bytes:slotBytes});
+    }
+    assert.deepEqual(await target.send('firmware-info', offer, life.signal), {status: 'no_job'});
+    assert.deepEqual(await target.send('firmware-start', offer, life.signal), {status: 'running'});
+    assert.deepEqual(await target.send('firmware-info', offer, life.signal), {status: 'running'});
+  }
+  const location = {latitudeE4: -123, longitudeE4: 1800000}, clock = {timeHost: 'test.example', utcMinutes: -720};
+  const first = send('weather-set', location, life.signal);
+  assert.deepEqual(await send('weather-info', {}, life.signal), {status: 'busy'});
+  assert.deepEqual(await first, {status: 'saved', configured: true, ...location});
+  assert.deepEqual(await send('clock-set', clock, life.signal), {status: 'saved', configured: true, ...clock});
+  assert.deepEqual(await send('clock-info', {}, life.signal), {status: 'ok', configured: true, ...clock});
+  assert.deepEqual(await send('weather-info', {}, life.signal), {status: 'ok', configured: true, ...location});
+  assert.deepEqual(await send('weather-clear', {}, life.signal), {status: 'cleared', configured: false});
+  await adapter.disconnect();
+  assert.equal(adapter.settingTarget(), undefined);
+  assert.deepEqual(await send('clock-info', {}, life.signal), {status: 'unavailable'});
 });

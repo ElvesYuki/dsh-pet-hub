@@ -22,8 +22,8 @@ async function readFile(path, limit) {
   } finally { await fd.close(); }
 }
 
-/** Load approved release metadata and verify the referenced image. Failure leaves OTA disabled. */
-export async function loadTrustedRelease(source) {
+/** Load approved release metadata and verify the referenced image. Desktop callers may request image errors for diagnosis after signature verification. */
+export async function loadTrustedRelease(source, {reportImageErrors = false} = {}) {
   if (!source) return undefined;
   try {
     const [manifest, signature, pem] = await Promise.all([
@@ -38,10 +38,14 @@ export async function loadTrustedRelease(source) {
       return undefined;
     const data = JSON.parse(new TextDecoder('utf-8', {fatal: true}).decode(manifest));
     const fields = ['schema', 'product', 'version', 'fromVersions', 'bytes', 'sha256'];
+    if (data.schema === 2) fields.push('layout', 'slotBytes', 'format');
     if (Object.keys(data).length !== fields.length || !fields.every(field => Object.hasOwn(data, field)) ||
-        data.schema !== 1 || data.product !== 'round-pet-175c-en-vp8') return undefined;
+        ![1, 2].includes(data.schema) || data.product !== 'round-pet-175c-en-vp8') return undefined;
     const release = releaseDescriptor({...data, file: source.image});
     await readFirmwareObject(release);
     return release;
-  } catch { return undefined; }
+  } catch (error) {
+    if (reportImageErrors && ['device_object', 'firmware_image_target'].includes(error.message)) throw error;
+    return undefined;
+  }
 }

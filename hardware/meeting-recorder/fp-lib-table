@@ -1,0 +1,1 @@
+(fp_lib_table (version 7) (lib (name "Recorder")(type "KiCad")(uri "${KIPRJMOD}/Recorder.pretty")(options "")(descr "Meeting recorder land patterns")))

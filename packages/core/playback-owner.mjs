@@ -11,6 +11,7 @@ const matches = (frame, ticket) => frame.role === ticket.role && frame.action ==
 /** One device boot scope. The caller provides verified session numbers and a monotonic clock. */
 export function createVpc1Owner({now = () => performance.now()} = {}) {
   let active, desired, action, firstFrame, lastReceipt, replayDesired;
+  let sentAt, firstFrameMs;
   let sessionFloor = 0, displayFloor = 0, lastTime = 0, disconnectedReason = null;
 
   function time() {
@@ -31,13 +32,14 @@ export function createVpc1Owner({now = () => performance.now()} = {}) {
     desired = undefined;
   }
 
-  function attach(session, {send, terminate, newBoot = false, externalHeartbeat = false}) {
+  function attach(session, {send, terminate, newBoot = false, externalHeartbeat = false, onPlaybackResult}) {
     const current = time();
     if (!Number.isInteger(session) || session <= (newBoot ? 0 : sessionFloor) || session > VPC1_U32_MAX)
       throw new Error('vpc1_session_order');
     if (typeof send !== 'function' || typeof terminate !== 'function') throw new Error('vpc1_transport');
     active?.close('superseded_connection');
     sessionFloor = session;
+    sentAt = firstFrameMs = undefined;
     if (newBoot) displayFloor = 0;
     disconnectedReason = null;
     firstFrame = lastReceipt = undefined;
@@ -55,7 +57,7 @@ export function createVpc1Owner({now = () => performance.now()} = {}) {
       terminate(reason);
     }
 
-    function sendRequest(type, target, ttl = 0) {
+    function sendRequest(type, target, ttl = 0, at) {
       if (sequence === VPC1_U32_MAX || pending.size >= outstandingLimit) {
         close('request_limit');
         return null;
@@ -63,14 +65,18 @@ export function createVpc1Owner({now = () => performance.now()} = {}) {
       const ticket = {session, sequence: ++sequence, role: target?.role ?? 0, action: target?.action ?? 0};
       const request = {ticket, type, target, accepted: false};
       pending.set(sequence, request);
-      if (type === kind.play) action = {...target, ticket, phase: 'sent', duplicate: false};
+      if (type === kind.play) {
+        sentAt = at;
+        firstFrameMs = undefined;
+        action = {...target, ticket, phase: 'sent', duplicate: false};
+      }
       try { send(encodeVpc1({kind: type, ...ticket, value: ttl})); }
       catch { close('transport_error'); return null; }
       return request;
     }
 
     function play(at) {
-      return desired ? sendRequest(kind.play, desired, desired.deadline - at) : null;
+      return desired ? sendRequest(kind.play, desired, desired.deadline - at, at) : null;
     }
 
     function currentAt(at) {
@@ -138,9 +144,13 @@ export function createVpc1Owner({now = () => performance.now()} = {}) {
         displayFloor = frame.value;
       }
       lastReceipt = {...frame, phase};
+      if (phase === 'missing' || (phase === 'presented' && isLatest)) onPlaybackResult?.(request.ticket, phase);
       if (isLatest) {
         action = {...action, phase};
-        if (phase === 'presented') firstFrame = {...request.ticket, displaySequence: frame.value};
+        if (phase === 'presented') {
+          firstFrame = {...request.ticket, displaySequence: frame.value};
+          firstFrameMs = at - sentAt;
+        }
         if (!replayDesired || stopReplay.has(phase)) desired = undefined;
       }
       return true;
@@ -169,6 +179,12 @@ export function createVpc1Owner({now = () => performance.now()} = {}) {
     attach,
     setAction(role, actionId, ttlMs) { setAction(role, actionId, ttlMs, true); },
     playCurrent(role, actionId, ttlMs) { return setAction(role, actionId, ttlMs, false); },
+    currentPlayback() {
+      expire(time());
+      if (!active || sentAt === undefined || action?.ticket?.session !== sessionFloor) return null;
+      return {sequence: action.ticket.sequence, action: action.action, phase: action.phase,
+        ...(action.phase === 'presented' && firstFrame ? {firstFrameMs} : {})};
+    },
     snapshot() {
       expire(time());
       return structuredClone({session: active ? sessionFloor : null, disconnectedReason, action: action ?? null,

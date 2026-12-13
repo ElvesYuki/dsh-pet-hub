@@ -1,5 +1,53 @@
 # 长期上下文索引
 
+[圆屏固件模块化规划](plans/roadmap.md#圆屏固件模块化整理) · [六阶段待办](current-todos.md#圆屏固件模块化整理)
+
+[陀螺优化路径、定版策略与跨页复用](plans/round-display-performance.md)
+
+[圆屏管理端与原窗口验收](plans/desktop-controls.md)
+
+[性能、音乐陪伴与指尖陀螺候选](plans/round-music-toys.md)
+
+[圆屏产品路线图 0.3.16–0.5.0](plans/roadmap.md#圆屏产品路线图) · [圆屏交互调研与 DSH Pet 0.4.14 素材差异](../reports/2026-12-12-round-interaction-research.md)
+
+[圆屏性能与可靠性](plans/round-performance.md) · [工作区基线与恢复](plans/workspace-baseline.md) · [圆屏双 3 MiB 分区、素材预算与上板回退](plans/round-storage-migration.md)
+
+[圆屏 24 MiB 通用资源分区与混合资源复验](plans/round-resources.md)
+
+DSH 全部对话 · [批次结算与终态回退](plans/dsh-aggregate-outcome.md) · [宿主服务晚就绪与状态恢复](plans/dsh-aggregate-startup.md)。
+
+圆屏音频 · [0.3.11 关断对照](plans/round-pet-music.md#0311-局域网升级) · [0.3.10 音乐启停](plans/round-pet-music.md#0310-局域网升级) · [0.3.9 播放收尾优化](plans/round-pet-music.md#039-局域网升级) · [0.3.8 短音定位](plans/round-pet-music.md#038-局域网升级) · [0.3.7 原声播放器](plans/round-pet-music.md#037-局域网升级) · [0.3.6 同曲对照](plans/round-pet-music.md#036-局域网升级) · [0.3.5 音频升级](plans/round-pet-music.md#035-局域网升级) · [录音对照](plans/round-pet-voice.md)
+
+圆屏睡眠 · [0.3.12 睡眠与唤醒](plans/round-pet-sleep.md#0312-局域网升级) · [0.3.11 唤醒停滞](plans/round-pet-sleep.md#0311-唤醒阶段停滞) · [0.3.4 局域网升级](plans/round-pet-sleep.md#034-局域网升级) · [日夜显示](plans/round-pet-sleep.md#034-日夜显示离线验证) · [0.3.2 低亮停滞现场](plans/round-pet-sleep.md#低亮停滞现场) · [0.3.3 局域网升级](plans/round-pet-sleep.md#033-局域网升级) · [0.3.4 像素位移](plans/round-pet-sleep.md#034-位移离线验证) · [分级降亮与关屏](plans/round-pet-sleep.md#034-屏幕保护离线验证)
+
+圆屏音乐 · [独立播放器与手势候选](plans/round-music-screen.md) · [独立播放网易云音乐规划](plans/roadmap.md#圆屏独立播放网易云音乐) · [本地播放器、曲目与验证](plans/round-pet-music.md) · [音频链路收尾计划](plans/round-pet-music.md#音频链路收尾计划)。
+
+圆屏鱼缸 · [缩放切换与捉水母动画](plans/round-pet-aquarium.md#鱼缸缩放切换与角色动画-specdiff) · [旧布局上板与回退](plans/round-pet-aquarium.md#缩放切换上板结果)。
+
+圆屏本地唤醒 · [WakeNet、唤醒词与板型验收](plans/round-pet-local-wake.md)。
+
+圆屏云端聊天 · [设备候选、模拟对端与云端接线](plans/round-pet-chat.md)。
+
+圆屏语音 · [本地短录音、回听和真机验收](plans/round-pet-voice.md)。
+
+设备页任务动画 · [首帧确认、动作选择与回退](plans/task-motion-actions.md)。
+
+设备页触发时机 · [按来源保存、范围与验证](plans/task-motion-triggers.md)。
+
+设备页最近联动 · [动作阶段、首帧回执与验证](plans/task-playback-feedback.md)。
+
+圆屏离线喂食 · [饭团入口、素材身份与应用槽预算](plans/round-pet-feeding.md)。
+
+圆屏自然入睡、低亮循环和任务唤醒 · [三段素材、帧边界抢占与验收](plans/round-pet-sleep.md)。
+
+设备页维护 · [局域网优先升级、USB 备用、真机安装和回退](plans/automatic-firmware-update.md) · [发布输入及天气／时钟设置](plans/desktop-device-maintenance.md)。
+
+圆屏主菜单 · [二级蜂巢](plans/round-pet-launcher.md#034-二级蜂巢离线验证) · [蜂巢布局、能力组合与圆形触摸热区](plans/round-pet-launcher.md)。
+
+圆屏扬声器提示音 · [首帧拟音、菜单音量及真机验收](plans/round-pet-audio-cues.md)。
+
+四麦录音机的主工程已转至 `ai-embedded-studio/boards/esp32s3-four-mic-recorder`。本仓库留存 [R1 PCB 快照](../../hardware/meeting-recorder/board-revision.md) · [打板、物料和组装入门](../../hardware/meeting-recorder/README.md) · [EastRising 2.8 英寸桌面试验](plans/eastrising-display-trial.md) · [四轨写卡、圆屏参考和主控选型](plans/es7210-recorder.md)。
+
 固件同仓开发 · [固件入口](../../firmware/README.md) · [共用协议](../protocol/firmware/README.md) · [迁移 Spec](plans/firmware-repository-migration-spec.md) · [Diff](plans/firmware-repository-migration-diff.md) · [验证与回退](../reports/2026-11-20-firmware-repository-migration.md)。
 
 ESP32 实时 3D 独立路线 · [大肥鱼模型、圆屏对照与资源盘点](../reports/2026-11-19-esp32-3d-bluefatfish.md) · [评估计划](plans/esp32-3d-character-evaluation.md)。

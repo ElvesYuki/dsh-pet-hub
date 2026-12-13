@@ -227,6 +227,10 @@ export function createDesktopDeviceLan({address, port, discoveryInterface = ''},
     },
     address: addressOf,
     signal,
+    firmwareTarget: () => !signal.aborted && !listenerFailed && server?.listening &&
+      (!discovery || sameEndpoint(listeningEndpoint, currentEndpoint())) ? adapter?.firmwareTarget() : undefined,
+    settingTarget: () => !signal.aborted && !listenerFailed && server?.listening &&
+      (!discovery || sameEndpoint(listeningEndpoint, currentEndpoint())) ? adapter?.settingTarget() : undefined,
     actionTarget: () => !signal.aborted && !listenerFailed && server?.listening &&
       (!discovery || sameEndpoint(listeningEndpoint, currentEndpoint())) ? adapter?.actionTarget() : undefined,
     close,

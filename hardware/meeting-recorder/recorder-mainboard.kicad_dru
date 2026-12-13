@@ -1,0 +1,20 @@
+(version 1)
+(rule "MK1 annulus / Infineon Figure 13"
+ (condition "A.memberOfFootprint('MK1') && B.memberOfFootprint('MK1')")
+ (constraint hole_clearance (min 0.125mm))
+ (constraint clearance (min 0.125mm)))
+(rule "MK2 annulus / Infineon Figure 13"
+ (condition "A.memberOfFootprint('MK2') && B.memberOfFootprint('MK2')")
+ (constraint hole_clearance (min 0.125mm))
+ (constraint clearance (min 0.125mm)))
+(rule "MK3 annulus / Infineon Figure 13"
+ (condition "A.memberOfFootprint('MK3') && B.memberOfFootprint('MK3')")
+ (constraint hole_clearance (min 0.125mm))
+ (constraint clearance (min 0.125mm)))
+(rule "MK4 annulus / Infineon Figure 13"
+ (condition "A.memberOfFootprint('MK4') && B.memberOfFootprint('MK4')")
+ (constraint hole_clearance (min 0.125mm))
+ (constraint clearance (min 0.125mm)))
+(rule "TYPE-C-31-M-12 adjacent stamped VBUS and return lands"
+ (condition "A.memberOfFootprint('J3') && B.memberOfFootprint('J3')")
+ (constraint clearance (min 0.099mm)))

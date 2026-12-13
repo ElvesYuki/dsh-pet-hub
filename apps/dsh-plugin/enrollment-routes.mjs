@@ -2,6 +2,8 @@ import {Readable} from 'node:stream';
 import {keys, uint64} from '../../packages/core/protocol.mjs';
 import {readJsonBody} from '../../packages/runtime/read-json-body.mjs';
 import {decodeNetworkBody, networkBodyLimit} from '../../packages/runtime/usb-wifi-settings.mjs';
+import {validatePanel, resourceBodyLimit, decodeResourceBody} from '../../packages/runtime/panel-control.mjs';
+import {validClock} from '../../packages/runtime/device-settings-wire.mjs';
 import {validateWeatherRequest} from '../../packages/runtime/usb-weather-settings.mjs';
 import {parseWeatherSearch, searchWeatherPlaces} from '../../packages/runtime/weather-geocoding.mjs';
 
@@ -12,9 +14,9 @@ const issues = [null, 'interrupted', 'unsupported', 'usb_unsupported', 'usb_not_
   'transport_unavailable'];
 const instanceId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
-async function readNetworkBody(request, signal, bytes) {
+async function readNetworkBody(request, signal, bytes, resource = false) {
   const length = request.headers.get('content-length');
-  if (length !== null && (!/^[0-9]{1,4}$/.test(length) || Number(length) > bytes.length)) throw Error('device_network_body');
+  if (length !== null && (!/^[0-9]{1,6}$/.test(length) || Number(length) > bytes.length)) throw Error('device_network_body');
   const reader = request.body.getReader();
   const cancel = () => { void reader.cancel().catch(() => {}); };
   signal.addEventListener('abort', cancel, {once: true});
@@ -33,7 +35,7 @@ async function readNetworkBody(request, signal, bytes) {
     }
     signal.throwIfAborted();
     if (length !== null && Number(length) !== used) throw Error('device_network_body');
-    return decodeNetworkBody(bytes.subarray(0, used));
+    return (resource ? decodeResourceBody : decodeNetworkBody)(bytes.subarray(0, used));
   } finally {
     signal.removeEventListener('abort', cancel);
     if (!complete) cancel();
@@ -56,6 +58,7 @@ export function registerEnrollmentRoutes(ctx, {owner, authorize, transport = 'de
       !['desktop-renderer', 'desktop-rc3-connection'].includes(transport)) throw new Error('invalid BOOT settings provider');
   const inHost = transport === 'desktop-rc3-connection';
   const networkAvailable = inHost && typeof owner.network === 'function';
+  let uploading = false;
   const weatherAvailable = inHost && typeof owner.weather === 'function';
   const enroll = usbEnrollment ? 'enroll-usb' : 'enroll';
   {
@@ -83,7 +86,7 @@ export function registerEnrollmentRoutes(ctx, {owner, authorize, transport = 'de
           url.protocol !== (inHost ? 'http:' : 'dsh-app:') || url.host !== (inHost ? 'dsh.internal' : 'app') ||
           url.username || url.password)
         return reply(404, {error: 'device_boot_route'});
-      const post = method === 'POST', network = route === 'network';
+      const post = method === 'POST', network = route === 'network' || route === 'resource';
       const origin = request.headers.get('origin'), site = request.headers.get('sec-fetch-site');
       const contentType = network ? 'application/octet-stream' : 'application/json';
       if ((origin !== null && (inHost || origin !== 'dsh-app://app')) || (site && site !== 'same-origin') ||
@@ -95,6 +98,21 @@ export function registerEnrollmentRoutes(ctx, {owner, authorize, transport = 'de
         signal.throwIfAborted();
         if (await authorize(request, {signal}) !== true) return reply(401, {error: 'device_boot_unauthorized'});
         signal.throwIfAborted();
+        if (route === 'resource') {
+          if (uploading) return reply(409, {status:'busy'});
+          uploading = true;
+          const bytes = Buffer.alloc(resourceBodyLimit);
+          try {
+            let input;
+            try {
+              input = await readNetworkBody(request, signal, bytes, true);
+              if (!instanceId.test(input.instanceId)) throw Error();
+            } catch { return reply(400, {status:'invalid'}); }
+            if (await authorize(request, {signal}) !== true) return reply(401, {error:'device_boot_unauthorized'});
+            signal.throwIfAborted();
+            return reply(200, await owner.panel(input, {signal:lifetime}));
+          } finally { bytes.fill(0); uploading = false; }
+        }
         if (network) {
           const bytes = Buffer.alloc(networkBodyLimit);
           try {
@@ -111,7 +129,30 @@ export function registerEnrollmentRoutes(ctx, {owner, authorize, transport = 'de
           const stream = Readable.fromWeb(request.body, {signal});
           try {
             input = await readJsonBody(stream, {signal});
-            if (route === 'weather-search') input = parseWeatherSearch(input);
+            if (route === 'panel' || route === 'sound') {
+              if (!instanceId.test(input.instanceId)) throw Error();
+              if (route === 'panel') validatePanel(input);
+              else {
+                keys(input, input.operation === 'info' ? ['instanceId','revision','operation'] : ['instanceId','revision','operation','volume']);
+                uint64(input.revision);
+                if (!['info','enable','mute','listen'].includes(input.operation) ||
+                    (input.operation !== 'info' && (!Number.isInteger(input.volume) || input.volume < 0 || input.volume > 7))) throw Error();
+              }
+            }
+            else if (route === 'firmware' && input.operation === 'refresh') keys(input, ['operation']);
+            else if (route === 'firmware') {
+              keys(input, ['instanceId', 'revision', 'operation']);
+              if (!instanceId.test(input.instanceId) || !Number.isSafeInteger(input.revision) || input.revision < 0 ||
+                  !['query', 'upgrade'].includes(input.operation)) throw Error('firmware_request');
+            }
+            else if (route === 'weather-search') input = parseWeatherSearch(input);
+            else if (route === 'clock') {
+              const write = input.operation === 'set';
+              keys(input, write ? ['instanceId', 'revision', 'operation', 'timeHost', 'utcMinutes'] : ['instanceId', 'revision', 'operation']);
+              uint64(input.revision);
+              if (!instanceId.test(input.instanceId) || (write ? !validClock(input.timeHost, input.utcMinutes) : input.operation !== 'info'))
+                throw Error('device_clock_request');
+            }
             else if (route === 'weather') validateWeatherRequest(input);
             else {
               keys(input, ['operation', 'instanceId', 'revision']);
@@ -125,6 +166,10 @@ export function registerEnrollmentRoutes(ctx, {owner, authorize, transport = 'de
           if (await authorize(request, {signal}) !== true) return reply(401, {error: 'device_boot_unauthorized'});
           signal.throwIfAborted();
         }
+        if (route === 'sound' || route === 'panel') return reply(200, await owner[route](input, {signal:lifetime}));
+        if (route === 'firmware-status') return reply(200, await owner.firmwareStatus());
+        if (route === 'firmware') return reply(200, await owner.firmwareCommand(input, {signal: lifetime}));
+        if (route === 'clock') return reply(200, await owner.clock(input, {signal: lifetime}));
         if (route === 'weather') return reply(200, await owner.weather(input, {signal: lifetime}));
         if (route === 'weather-search') {
           if (searches.size >= 4) return reply(429, {error: 'device_geocoding_busy'});
@@ -144,16 +189,19 @@ export function registerEnrollmentRoutes(ctx, {owner, authorize, transport = 'de
             !issues.includes(issue) || typeof deviceChecked !== 'boolean') return reply(503, {error: 'device_boot_unavailable'});
         return reply(200, {instanceId: id, revision, phase, busy, issue, deviceChecked,
           ...(usbEnrollment ? {usbEnrollment: true} : {}), ...(networkAvailable ? {networkAvailable: true} : {}),
-          ...(weatherAvailable ? {weatherAvailable: true} : {})});
+          ...(weatherAvailable ? {weatherAvailable: true} : {}), ...(inHost && owner.firmwareStatus ? {firmwareAvailable: true} : {}), ...(owner.settingsOnline?.() ? {lanSettings: true} : {})});
       } catch (error) {
-        return ['device_boot_stale', 'device_boot_busy', 'device_boot_wrong_phase'].includes(error.code) ?
+        return error.status === 409 || ['device_boot_stale', 'device_boot_busy', 'device_boot_wrong_phase'].includes(error.code) ?
           reply(409, {error: 'device_boot_state_changed'}) : reply(503, {error: 'device_boot_unavailable'});
       }
     }
 
     try {
       for (const [method, route] of [['GET', 'status'], ['POST', 'command'],
-        ...(networkAvailable ? [['POST', 'network']] : []), ...(weatherAvailable ? [['POST', 'weather'], ['POST', 'weather-search']] : [])]) {
+        ...(inHost && owner.firmwareStatus ? [['GET', 'firmware-status'], ['POST', 'firmware']] : []),
+        ...(inHost && owner.panel ? [['POST','panel'], ['POST','resource']] : []),
+        ...(inHost && owner.sound ? [['POST','sound']] : []),
+        ...(inHost && owner.clock ? [['POST', 'clock']] : []), ...(networkAvailable ? [['POST', 'network']] : []), ...(weatherAvailable ? [['POST', 'weather'], ['POST', 'weather-search']] : [])]) {
         disposers.push(ctx.connection.fetch.register({path: prefix + route, methods: [method],
           requestBody: method === 'POST' ? 'streaming' : 'buffered', fetch: request => dispatch(request, method, route)}));
       }

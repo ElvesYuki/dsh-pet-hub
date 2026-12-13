@@ -25,7 +25,9 @@ export function registerTaskSourceRoutes(ctx, owner) {
       catch { return reply(400, {error: 'task_source_invalid'}); }
       finally { stream.destroy(); }
       signal.throwIfAborted();
-      return reply(200, owner.select(input));
+      if (path === prefix + 'preview') return reply(200, owner.preview(input));
+      if (path === prefix + 'actions') return reply(200, owner.setActions(input));
+      return reply(200, path === prefix + 'triggers' ? owner.setTriggers(input) : owner.select(input));
     } catch (error) {
       if (error.code === 'task_source_invalid') return reply(400, {error: error.code});
       if (error.code === 'task_source_conflict') return reply(409, {error: error.code});
@@ -39,7 +41,7 @@ export function registerTaskSourceRoutes(ctx, owner) {
     finally { await owner.close(); }
   };
   try {
-    for (const [method, route] of [['GET', 'status'], ['POST', 'select']]) {
+    for (const [method, route] of [['GET', 'status'], ['POST', 'select'], ['POST', 'triggers'], ['POST', 'actions'], ...(owner.preview ? [['POST','preview']] : [])]) {
       const path = prefix + route;
       disposers.push(ctx.connection.fetch.register({path, methods: [method],
         requestBody: method === 'POST' ? 'streaming' : 'buffered', fetch: request => dispatch(request, method, path)}));

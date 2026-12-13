@@ -10,11 +10,18 @@
 namespace vp8_ota {
 constexpr std::array<uint16_t, 8> automatic_idle_actions{6, 13, 17, 39, 59, 62, 64, 77};
 
+#if PET_STORAGE_V2
+constexpr std::array<uint16_t, 36> swipe_actions{
+  5, 6, 10, 11, 13, 17, 19, 20, 21, 25, 29, 31, 36, 37, 39, 40, 44, 48,
+  49, 51, 52, 54, 59, 60, 62, 64, 69, 74, 77, 86, 87, 89, 90, 92, 93, 95,
+};
+#else
 // Horizontal swipes keep the broader library in its existing order.
 constexpr std::array<uint16_t, 37> swipe_actions{
   5, 6, 9, 10, 13, 14, 17, 19, 21, 24, 25, 26, 27, 28, 29, 30, 31, 32, 34,
   36, 38, 39, 44, 47, 49, 50, 51, 52, 59, 62, 63, 64, 70, 73, 74, 76, 77,
 };
+#endif
 
 template<class Installed>
 std::optional<uint16_t> browse_action(uint16_t from, vp8_daily::Input input, Installed installed) {

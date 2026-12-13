@@ -1,6 +1,10 @@
+import {encodePanel, decodePanel, supportsPanel} from './panel-control.mjs';
 import {createECDH, randomBytes, timingSafeEqual} from 'node:crypto';
 import {addAbortListener} from 'node:events';
 import {requireThat} from '../core/protocol.mjs';
+import {encodeFirmwareRecord, decodeFirmwareReceipt} from './firmware-wire.mjs';
+import {encodeDeviceSetting, decodeSettingReceipt} from './device-settings-wire.mjs';
+import {taskActionIds} from '../core/task-motion.mjs';
 import {createVpc1Owner} from '../core/playback-owner.mjs';
 import {decodeVpc1, VPC1_KIND} from '../core/playback-wire.mjs';
 import {VPL1, createVpl1Framer, decodeVpl1Status, openVpl1, sealVpl1, vpl1Frame, vpl1Keys, vpl1Tag,
@@ -56,7 +60,33 @@ export function createDeviceTcpAdapter({trust, usbIdentity = trust.usbIdentity, 
     let phase = VPL1.hello, link, telemetry, legacyTimer, ackTimer, signing, secretKeys;
     let peerBoot, version, transcript, session, rx = 0, tx = 0, probe;
     let statusSequence = 0, lastStatusAt, ackSequence = 0, lastAckAt;
-    let ended = false;
+    let lastDevice, proofFloor = 0;
+    const confirmed = new Set();
+    let ended = false, setting, settingId = 0;
+    function finishSetting(result) {
+      if (!setting) return;
+      const request = setting;
+      setting = undefined;
+      clearTimeout(request.timer);
+      request.signal.removeEventListener('abort', request.abort);
+      request.resolve(result);
+    }
+    const settings = async (op, input, signal) => {
+      if (op === 'panel' && !settings.supports(input)) return {status:'unavailable'};
+      const firmware = op.startsWith('firmware-');
+      if (!fresh() || version < (firmware ? 5 : 4) || signal.aborted) return {status: firmware ? 'not_sent' : 'unavailable'};
+      if (setting) return {status: firmware ? 'local_busy' : 'busy'};
+      trust.assertCurrent();
+      const id = ++settingId;
+      const body = op === 'panel' ? encodePanel(id, input) : firmware ? encodeFirmwareRecord(id, op, input) : encodeDeviceSetting(id, op, input);
+      const pending = Promise.withResolvers();
+      const abort = () => stop('setting_interrupted');
+      setting = {id, op, input, signal, abort, resolve: pending.resolve, timer: setTimeout(abort, op === 'panel' && input.operation === 'install' ? 20000 : 5000)};
+      signal.addEventListener('abort', abort, {once: true});
+      try { sendRecord(VPL1.setting, body); }
+      catch { stop('setting_send_failed'); }
+      return pending.promise;
+    };
     const timer = setTimeout(() => stop('handshake_timeout'), handshakeMs);
     timer.unref();
     const fresh = () => pushStatus && !ended && active === connection &&
@@ -66,8 +96,24 @@ export function createDeviceTcpAdapter({trust, usbIdentity = trust.usbIdentity, 
       try { trust.assertCurrent(); }
       catch { stop('revoked'); return false; }
       return owner.playCurrent(role, action, ttlMs);
+    }, canPreview() {
+      const phase = owner.currentPlayback()?.phase;
+      return fresh() && !lastDevice.busy && !lastDevice.selected && !['sent','accepted'].includes(phase);
+    }, confirmedActions() {
+      return fresh() && !lastDevice.busy && !lastDevice.selected ? taskActionIds.filter(id => confirmed.has(id)) : [];
+    }, currentPlayback() {
+      return fresh() ? owner.currentPlayback() : null;
     }});
-    const connection = {stop, actionTarget: () => fresh() ? target : undefined,
+    const firmware = {get boot() { return peerBoot.toString(); }, address: socket.localAddress, peerAddress: socket.remoteAddress, send: settings,
+      snapshot() {
+        if (!fresh()) return null;
+        trust.assertCurrent();
+        return lastDevice;
+      }};
+    Object.assign(settings, {address:socket.localAddress, peerAddress:socket.remoteAddress,
+      supports: input => fresh() && version === 6 && supportsPanel(lastDevice, input)});
+    const connection = {stop, firmwareTarget: () => fresh() && version >= 5 ? firmware : undefined,
+      settingTarget: () => fresh() && version >= 4 ? settings : undefined, actionTarget: () => fresh() ? target : undefined,
       done: socketClosed.promise.then(() => signing).finally(() => {
       if (candidate === connection) candidate = undefined;
       connections.delete(connection);
@@ -78,6 +124,8 @@ export function createDeviceTcpAdapter({trust, usbIdentity = trust.usbIdentity, 
     function stop(reason) {
       if (ended) return;
       ended = true;
+      finishSetting({status: setting?.op.endsWith('-info') ||
+        (setting?.op === 'panel' && setting.input.operation === 'info') ? 'unavailable' : 'unknown'});
       clearTimeout(timer);
       clearInterval(legacyTimer);
       if (ackTimer !== undefined) unschedule(ackTimer);
@@ -126,11 +174,11 @@ export function createDeviceTcpAdapter({trust, usbIdentity = trust.usbIdentity, 
       trust.assertCurrent();
       const offers = data[193];
       requireThat(trust.matches(data.subarray(0, 88)) && nonzero(data.subarray(96, 128)) &&
-        data[128] === 4 && (pushStatus ? offers === 4 : (offers & ~3) === 0), 'vpl1_hello');
+        data[128] === 4 && (pushStatus ? [4, 12, 28, 60].includes(offers) : (offers & ~3) === 0), 'vpl1_hello');
       peerBoot = data.readBigUInt64LE(88);
       requireThat(peerBoot !== 0n && !retired.has(peerBoot), 'vpl1_boot');
       const offersVersion = statusVersion !== 0 && (offers & (1 << (statusVersion - 1))) !== 0;
-      version = pushStatus ? 3 : offersVersion && attach ? statusVersion : 0;
+      version = pushStatus ? ({4: 3, 12: 4, 28: 5, 60: 6}[offers]) : offersVersion && attach ? statusVersion : 0;
       const ephemeral = createECDH('prime256v1');
       const publicKey = ephemeral.generateKeys();
       const prefix = Buffer.concat([randomBytes(32), publicKey, Buffer.from([version])]);
@@ -168,7 +216,12 @@ export function createDeviceTcpAdapter({trust, usbIdentity = trust.usbIdentity, 
       phase = VPL1.control;
       active = connection;
       link = owner.attach(session, {newBoot, externalHeartbeat: version !== 0,
-        send: payload => sendRecord(VPL1.control, payload), terminate: stop});
+        send: payload => sendRecord(VPL1.control, payload), terminate: stop,
+        onPlaybackResult({role, action, sequence}, phase) {
+          if (role !== 0 || !taskActionIds.includes(action)) return;
+          if (phase === 'missing') confirmed.delete(action);
+          else if (sequence > proofFloor && fresh() && !lastDevice.busy && !lastDevice.selected) confirmed.add(action);
+        }});
       if (ended) return;
       if (pushStatus) {
         telemetry = attach({usbIdentity: trust.usbIdentity, push: true, close: () => stop('status_closed')});
@@ -209,8 +262,17 @@ export function createDeviceTcpAdapter({trust, usbIdentity = trust.usbIdentity, 
         return !ended;
       }
       requireThat(phase === VPL1.control && active === connection &&
-        (type === VPL1.control || (type === VPL1.status && version !== 0)), 'vpl1_direction');
+        (type === VPL1.control || (type === VPL1.settingReceipt && version >= 4 && setting) || (type === VPL1.status && version !== 0)), 'vpl1_direction');
       const payload = openVpl1(frame, ++rx, secretKeys.fromDevice);
+      if (type === VPL1.settingReceipt) {
+        if (setting.op === 'panel') {
+          finishSetting(decodePanel(payload, setting.id, setting.input));
+          return true;
+        }
+        const decode = setting.op.startsWith('firmware-') ? decodeFirmwareReceipt : decodeSettingReceipt;
+        finishSetting(decode(payload, setting.id, setting.op, setting.input));
+        return true;
+      }
       if (type === VPL1.control) {
         const control = decodeVpc1(payload);
         requireThat(!pushStatus || control.kind !== VPC1_KIND.pong, 'vpl1_push_pong');
@@ -219,7 +281,17 @@ export function createDeviceTcpAdapter({trust, usbIdentity = trust.usbIdentity, 
       if (pushStatus) {
         const ticket = vpl1StatusTicket(payload, 2);
         requireThat(ticket.session === session && ticket.sequence === statusSequence + 1, 'vpl1_status_ticket');
-        requireThat(telemetry.receive(ticket.sequence, decodeVpl1Status(payload, 2).value), 'vpl1_status_rejected');
+        const previouslyMaintaining = lastDevice?.busy || lastDevice?.selected;
+        const next = decodeVpl1Status(payload, version === 6 ? 3 : 2).value;
+        if (version === 6 && lastDevice) requireThat(next.layout === lastDevice.layout &&
+          next.version === lastDevice.version && next.slot === lastDevice.slot &&
+          next.features === lastDevice.features, 'device_identity_changed');
+        lastDevice = next;
+        requireThat(telemetry.receive(ticket.sequence, lastDevice), 'vpl1_status_rejected');
+        if (!fresh() || previouslyMaintaining || lastDevice.busy || lastDevice.selected) {
+          confirmed.clear();
+          proofFloor = owner.currentPlayback()?.sequence ?? proofFloor;
+        }
         statusSequence = ticket.sequence;
         lastStatusAt = now();
         queueStatusAck();
@@ -248,7 +320,7 @@ export function createDeviceTcpAdapter({trust, usbIdentity = trust.usbIdentity, 
     return true;
   }
 
-  return Object.freeze({accept, close, disconnect, snapshot: owner.snapshot, actionTarget: () => active?.actionTarget(), setAction(...args) {
+  return Object.freeze({accept, close, disconnect, snapshot: owner.snapshot, firmwareTarget: () => active?.firmwareTarget(), settingTarget: () => active?.settingTarget(), actionTarget: () => active?.actionTarget(), setAction(...args) {
     requireThat(!stopped, 'vpl1_closed');
     trust.assertCurrent();
     owner.setAction(...args);

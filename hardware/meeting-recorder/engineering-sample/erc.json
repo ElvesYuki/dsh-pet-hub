@@ -1,0 +1,76 @@
+{
+    "$schema": "https://schemas.kicad.org/erc.v1.json",
+    "coordinate_units": "mm",
+    "date": "2026-11-27T11:20:31",
+    "ignored_checks": [
+        {
+            "description": "Global label only appears once in the schematic",
+            "key": "single_global_label"
+        },
+        {
+            "description": "Four connection points are joined together",
+            "key": "four_way_junction"
+        },
+        {
+            "description": "SPICE model issue",
+            "key": "simulation_model_issue"
+        },
+        {
+            "description": "Assigned footprint doesn't match footprint filters",
+            "key": "footprint_filter"
+        }
+    ],
+    "included_severities": [
+        "error",
+        "warning"
+    ],
+    "kicad_version": "10.0.8",
+    "sheets": [
+        {
+            "path": "/",
+            "uuid_path": "/08730ba8-cdb9-5e46-bab3-5245215821f1",
+            "violations": []
+        },
+        {
+            "path": "/Processor/",
+            "uuid_path": "/08730ba8-cdb9-5e46-bab3-5245215821f1/41d16429-4ff1-574f-8273-d2b850743fa1",
+            "violations": []
+        },
+        {
+            "path": "/Playback and storage/",
+            "uuid_path": "/08730ba8-cdb9-5e46-bab3-5245215821f1/46306c93-1b84-5f3e-8c43-a33d83d3114c",
+            "violations": []
+        },
+        {
+            "path": "/Keys and control/",
+            "uuid_path": "/08730ba8-cdb9-5e46-bab3-5245215821f1/5df57f69-228d-518f-bf50-540132baf75f",
+            "violations": []
+        },
+        {
+            "path": "/Audio inputs/",
+            "uuid_path": "/08730ba8-cdb9-5e46-bab3-5245215821f1/9286e396-647c-5bfc-b0cb-f52735e3f6f1",
+            "violations": []
+        },
+        {
+            "path": "/USB and battery/",
+            "uuid_path": "/08730ba8-cdb9-5e46-bab3-5245215821f1/8ab96c68-e8dd-51a8-b0c2-85969e202b04",
+            "violations": []
+        },
+        {
+            "path": "/Display power and FPC/",
+            "uuid_path": "/08730ba8-cdb9-5e46-bab3-5245215821f1/c1636a09-aaea-5176-95dc-41193f96982b",
+            "violations": []
+        },
+        {
+            "path": "/Audio converter/",
+            "uuid_path": "/08730ba8-cdb9-5e46-bab3-5245215821f1/2558754b-9b91-53f4-a4a6-61de4edc9e0b",
+            "violations": []
+        },
+        {
+            "path": "/System regulator/",
+            "uuid_path": "/08730ba8-cdb9-5e46-bab3-5245215821f1/7605b3e9-315c-578e-b187-df771b614af0",
+            "violations": []
+        }
+    ],
+    "source": "recorder-mainboard.kicad_sch"
+}

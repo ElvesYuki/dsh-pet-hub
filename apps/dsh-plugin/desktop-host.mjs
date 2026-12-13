@@ -40,6 +40,7 @@ export function apply(ctx, {deviceEnrollment, unifiedDeviceStatus, deviceStatusP
     config.managedDesktopDevice && config.desktopDeviceNoCode && !config.deviceUpdateOrigin && !options?.connectTelemetry ?
     createDesktopDeviceLan({address: deviceLan.address, port: Number(deviceLan.port), discoveryInterface: deviceLan.discoveryInterface}) : null;
   applyBootDesktopConfig(ctx, deviceEnrollment, {sharedUsb: true, statusV2: unifiedDeviceStatus, connectLan: lan?.connectEnrollment,
+    settingTarget: lan?.settingTarget, firmwareTarget: lan?.firmwareTarget,
     lanDiscovery: Boolean(lan && deviceLan.discoveryInterface)});
   const applied = applyDesktop(ctx, config, {...options, statusV2: unifiedDeviceStatus, statusPush,
     connectTelemetry: lan?.connectTelemetry ?? options?.connectTelemetry});
@@ -55,10 +56,10 @@ export function apply(ctx, {deviceEnrollment, unifiedDeviceStatus, deviceStatusP
     const readState = (request, signal) => dshRead('state', request, signal);
     const readEvents = (request, signal) => dshRead('events', request, signal);
     const readers = {dsh: id => openDshTaskSource(id, readState, readEvents)};
-    const aggregateReaders = {};
-    if (typeof ctx.get('sessionController', false)?.list === 'function') {
-      aggregateReaders.dsh = id => openDshTaskAggregate(id, (request, signal) => dshRead('list', request, signal), readState, readEvents);
-    }
+    // The desktop host can finish publishing its controller after this effect starts.
+    const aggregateReaders = {dsh: id => openDshTaskAggregate(id,
+      (request, signal) => dshRead('list', request, signal), readState, readEvents)};
+    const aggregateAvailable = source => source !== 'dsh' || typeof ctx.get('sessionController', false)?.list === 'function';
     if (!codexHookSocket && isAbsolute(codexSocket ?? '')) readers.codex = id => openCodexTaskSource(id, {socket: codexSocket});
     if (!codexSocket && isAbsolute(codexHookSocket ?? '')) {
       readers.codex = id => openCodexHookTaskSource(id, codexHookSocket);
@@ -67,7 +68,8 @@ export function apply(ctx, {deviceEnrollment, unifiedDeviceStatus, deviceStatusP
     if (source) readers.pet = () => openPetTaskSource(source);
     const defaults = source && isPetSessionId(sessionId) ? {source: 'pet', sessionId} : {source: 'off', sessionId: ''};
     try {
-      const owner = openTaskSelection({directory: dirname(config.runtimeDirectory), defaults, readers, aggregateReaders, lan});
+      const owner = openTaskSelection({directory: dirname(config.runtimeDirectory), defaults, readers, aggregateReaders,
+        aggregateAvailable, codexHook: Boolean(codexHookSocket), lan});
       return registerTaskSourceRoutes(ctx, owner);
     } catch { console.error('[dsh-pet-hub] Task sources unavailable.'); }
   }, 'pet-hub: task-source settings');

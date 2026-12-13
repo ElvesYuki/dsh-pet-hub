@@ -7,7 +7,7 @@
 namespace vp8_daily {
 enum class Input : uint8_t { none, wave, previous, next, surprise, usb_connected, battery_full, battery_low,
                              motion_shake, motion_tilt, wake_touch, wake_external, petting, open_menu, focus_due,
-                             open_focus, wake_lift, control_ready };
+                             open_focus, wake_lift, control_ready, feed_tap, wake_voice, open_music, music_done };
 
 class TouchGesture {
 public:

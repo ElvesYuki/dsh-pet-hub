@@ -8,8 +8,14 @@
 #include <string_view>
 
 namespace vp8_status {
-constexpr uint8_t version = 2;
-constexpr size_t min_size = 6, max_size = 68;
+#if PET_STORAGE_V2 && PET_RESOURCES && VP8_DESKTOP_INTERNET
+constexpr bool managed = true;
+#else
+constexpr bool managed = false;
+#endif
+constexpr uint8_t version = managed ? 3 : 2;
+constexpr size_t header = managed ? 9 : 5;
+constexpr size_t min_size = header + 1, max_size = 68;
 using Bytes = std::span<const uint8_t>;
 
 struct Battery {

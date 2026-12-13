@@ -9,7 +9,7 @@ writeFileSync('dist/client.connection.js', `(() => {\n${body}\nwindow.__ModuleLo
 const boot = bundle(['packages/ui/enrollment-settings.mjs', 'apps/dsh-plugin/enrollment-client.mjs']);
 writeFileSync('dist/client.boot-review.js', `(() => {\n${body}\n${boot}\nwindow.__ModuleLoader__.load({id:'dsh-pet-hub',factory:makeEnrollmentClientFactory()});\n})();\n`);
 const desktopDevice = bundle(['packages/ui/device-settings-style.mjs', 'packages/ui/device-settings-view.mjs',
-  'packages/ui/wifi-settings.mjs', 'packages/ui/weather-settings.mjs', 'packages/ui/device-settings-page.mjs',
+  'packages/ui/wifi-settings.mjs', 'packages/ui/weather-settings.mjs', 'packages/ui/device-maintenance.mjs', 'packages/ui/device-controls.mjs', 'packages/ui/device-settings-page.mjs',
   'packages/ui/task-source-settings.mjs', 'apps/dsh-plugin/client-desktop-combined.mjs']);
 writeFileSync('dist/client.desktop-combined.js', `(() => {\n${body}\n${desktopDevice}\nwindow.__ModuleLoader__.load({id:'dsh-pet-hub',factory:makeCombinedDesktopClientFactory()});\n})();\n`);
 cpSync('packages', 'dist/packages', { recursive: true, filter: path => !/(^|\/)simulator(\/|$)/.test(path) });

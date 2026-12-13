@@ -564,7 +564,8 @@ test('confirmed discovery starts the listener after restart with no USB', {timeo
   }
 });
 
-test('push mode authenticates, only ACKs fresh new statuses and falls back at the 6/9 second deadlines', {timeout: 10000}, async t => {
+for (const managed of [false, true]) test(managed ? 'management negotiation carries layout and correlated settings over authenticated loopback' :
+  'push mode authenticates, only ACKs fresh new statuses and falls back at the 6/9 second deadlines', {timeout: 10000}, async t => {
   const clock = fakeClock(), {trust, store} = makeTrust(t), life = new AbortController();
   const sources = createDesktopStatusSources({usbIdentity: identity, lifetime: life.signal, clock,
     usbAttachment: () => 'usb', usbStatus: () => ({sameUsbTarget: true}),
@@ -593,11 +594,11 @@ test('push mode authenticates, only ACKs fresh new statuses and falls back at th
   hello.writeBigUInt64LE(66n,88);
   hello.fill(8,96,128);
   hello.set(ephemeral.generateKeys(),128);
-  hello[193]=4;
+  hello[193]=managed ? 60 : 4;
   socket.write(vpl1Frame(VPL1.hello, hello));
   const auth = await next();
   assert.equal(auth.type, VPL1.auth);
-  assert.equal(auth.frame[105], 3);
+  assert.equal(auth.frame[105], managed ? 6 : 3);
   const transcript = vpl1Transcript(hello, auth.frame.subarray(8,106));
   const keys = vpl1Keys(ephemeral.computeSecret(auth.frame.subarray(40,105)), transcript);
   const serial = sequencePair(1,0).subarray(0,4);
@@ -609,23 +610,69 @@ test('push mode authenticates, only ACKs fresh new statuses and falls back at th
   assert.deepEqual(finish.frame.subarray(8),vpl1Tag(keys.toDevice,'hub-finish',transcript,serial));
   let tx = 1;
   socket.write(sealVpl1(VPL1.ready,tx,serial,keys.fromDevice));
-  const status = (seq,version) => socket.write(sealVpl1(VPL1.status,++tx,
-    Buffer.concat([sequencePair(1,seq),minimalStatusV2(version,1)]),keys.fromDevice));
+  const status = (seq,version,maintenance = 0) => socket.write(sealVpl1(VPL1.status,++tx,
+    Buffer.concat([sequencePair(1,seq),managed ?
+      Buffer.concat([Buffer.from([3,1,0,version.length,maintenance,3,3,3,255]),Buffer.from(version)]) :
+      minimalStatusV2(version,1,maintenance)]),keys.fromDevice));
   status(1,'0.1.40');
   const firstAck = await next();
   assert.equal(firstAck.type,VPL1.statusAck);
   assert.deepEqual(openVpl1(firstAck.frame,1,keys.toDevice),sequencePair(1,1));
+  if (managed) {
+    assert.equal(adapter.firmwareTarget().snapshot().layout, 'shared');
+    assert.equal(sources.snapshot().networkStatus.device.features,255);
+    const pending = adapter.settingTarget()('panel',{group:'sound',operation:'info'},life.signal);
+    const frame = await next();
+    assert.equal(frame.type,VPL1.setting);
+    const request = openVpl1(frame.frame,2,keys.toDevice);
+    assert.deepEqual([...request.subarray(4,8)], [8,0,1,1]);
+    const reply = Buffer.from(request);
+    reply[5]=1; reply[8]=1; reply[12]=4;
+    socket.write(sealVpl1(VPL1.settingReceipt,++tx,reply,keys.fromDevice));
+    assert.deepEqual(await pending,{status:'ok',generation:1,value:{volume:4}});
+    const interrupted = adapter.settingTarget()('panel',{group:'sound',operation:'info'},life.signal);
+    assert.equal((await next()).type,VPL1.setting);
+    status(2,'0.1.41');
+    await eof;
+    assert.deepEqual(await interrupted,{status:'unavailable'});
+    assert.equal(adapter.settingTarget(),undefined);
+    return;
+  }
+  const playback = adapter.actionTarget();
+  let sent = 1, display = 0;
+  async function play(action, outcome) {
+    assert.equal(playback.play(0, action, 1500), true);
+    const request = decodeVpc1(openVpl1((await next()).frame, ++sent, keys.toDevice));
+    assert.equal(request.action, action);
+    for (const kind of [playbackKind.accepted, outcome]) {
+      socket.write(sealVpl1(VPL1.control, ++tx, encodeVpc1({...request, kind,
+        value: kind === playbackKind.presented ? ++display : 0}), keys.fromDevice));
+      await eventually(() => adapter.snapshot().lastReceipt?.kind === kind);
+    }
+  }
+  assert.deepEqual(playback.confirmedActions(), []);
+  await play(4, playbackKind.presented);
+  assert.deepEqual(playback.confirmedActions(), []);
+  await play(41, playbackKind.presented);
+  assert.deepEqual(playback.confirmedActions(), [41]);
+  await play(41, playbackKind.missing);
+  assert.deepEqual(playback.confirmedActions(), []);
+  await play(2, playbackKind.presented);
+  assert.deepEqual(playback.confirmedActions(), [2]);
   clock.to(3000);
-  status(2,'0.1.41');
+  status(2,'0.1.41',1);
   await eventually(() => sources.snapshot().networkStatus?.device.version==='0.1.41');
+  assert.deepEqual(playback.confirmedActions(), []);
+  await play(1, playbackKind.presented);
   clock.to(6000);
   status(3,'0.1.42');
   await eventually(() => sources.snapshot().networkStatus?.device.version==='0.1.42');
   assert.equal(frames.length,0);
   clock.to(9000);
+  assert.deepEqual(playback.confirmedActions(), []);
   const later = await next();
   assert.equal(later.type,VPL1.statusAck);
-  assert.deepEqual(openVpl1(later.frame,2,keys.toDevice),sequencePair(1,3));
+  assert.deepEqual(openVpl1(later.frame,++sent,keys.toDevice),sequencePair(1,3));
   clock.to(11999);
   assert.ok(sources.snapshot().networkStatus);
   clock.to(12000);
@@ -796,9 +843,21 @@ test('DSH extended events reach the authenticated firmware peer as one Play per 
       });
       assert.equal(outcome.sequence, sequence);
       assert.equal(outcome.displaySequence, sequence);
+      const feedback = motion.playback();
+      assert.deepEqual(Object.keys(feedback).sort(), ['action', 'firstFrameMs', 'phase']);
+      assert.equal(feedback.action, action);
+      assert.equal(feedback.phase, 'presented');
+      assert.ok(Number.isSafeInteger(feedback.firstFrameMs) && feedback.firstFrameMs >= 0);
     }
     function advance(next) { state = next; counter++; }
     await eventually(() => reads >= 2);
+    motion.setTriggers(['thinking']);
+    advance('thinking');
+    const initialReads = reads;
+    await eventually(() => reads >= initialReads + 3);
+    motion.setTriggers([]);
+    await eventually(() => reads >= initialReads + 6);
+    assert.equal(motion.playback(), null);
     advance('waiting');
     await display(41, 1);
     advance('working');

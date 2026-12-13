@@ -2,6 +2,8 @@ import {closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpath
 import {join} from 'node:path';
 import {keys, requireThat, same} from '../../packages/core/protocol.mjs';
 import {openDeviceBindingIndex} from '../../packages/runtime/device-binding-index.mjs';
+import {firmwareError} from '../../packages/runtime/firmware-route.mjs';
+import {openDesktopFirmware} from '../../packages/runtime/desktop-firmware.mjs';
 import {openDeviceLanPins} from '../../packages/runtime/device-lan-pin.mjs';
 import {createBootKeychain, enrollmentDirectory} from '../../packages/runtime/device-keychain.mjs';
 import {createEnrollmentCoordinator} from '../../packages/runtime/device-enrollment-owner.mjs';
@@ -70,9 +72,56 @@ export function apply(ctx) {
   catch (error) { void owner.close(); throw error; }
 }
 
+/**
+ * Lazy local release, replaced only on explicit refresh. A failed check remains
+ * visible until the next refresh. Closing waits for any in-flight verification.
+ */
+export function manageDesktopRelease(open) {
+  let current, loading, failure, closed = false;
+  function load(refresh) {
+    requireThat(!closed, 'firmware_closed');
+    if (loading) return loading;
+    if (!refresh && (current || failure)) return;
+    requireThat(!current || current.canRefresh(), 'firmware_busy');
+    const previous = current;
+    current = undefined;
+    loading = Promise.resolve().then(async () => {
+      await previous?.close();
+      if (closed) return;
+      try {
+        current = await open();
+        failure = undefined;
+      } catch (error) {
+        failure = firmwareError(error) === 'object_rejected' ? 'object_rejected' : 'release_unavailable';
+      }
+    }).finally(() => { loading = undefined; });
+    return loading;
+  }
+  async function status(refresh = false) {
+    await load(refresh);
+    requireThat(!closed, 'firmware_closed');
+    return current?.status() ?? {update:null, error:failure};
+  }
+  return {
+    firmwareStatus: () => status(),
+    async firmwareCommand(input, {signal}) {
+      signal.throwIfAborted();
+      if (input.operation === 'refresh') return status(true);
+      requireThat(!closed && !loading && current, 'firmware_release_unavailable');
+      return current.command(input);
+    },
+    async close() {
+      closed = true;
+      await loading;
+      await current?.close();
+      current = undefined;
+    },
+  };
+}
+
 /** Shared by the dedicated rc.3 package and the isolated native smoke test. */
 export function createDeviceEnrollmentOwner(directory, {usbEnrollment = false, sharedUsb = false, lanCandidate = false,
-  lanDiscovery = false, statusV2} = {}) {
+  lanDiscovery = false, settingTarget, firmwareTarget, statusV2} = {}) {
   const root = enrollmentDirectory(directory), keys = createBootKeychain(root);
   const identity = lstatSync(root, {bigint: true});
   const selected = sharedUsb ? readPeer(root) : undefined;
@@ -83,7 +132,7 @@ export function createDeviceEnrollmentOwner(directory, {usbEnrollment = false, s
     if (selected?.mode === 'usb') untrack = trackDesktopUsbTarget('binding', selected.usbIdentity);
     const networkAllowed = usbEnrollment && selected?.mode === 'usb' ?
       () => desktopUsbStatus().sameUsbTarget !== false : undefined;
-    owner = createEnrollmentCoordinator({store, keys, usbEnrollment, networkAllowed, statusV2,
+    owner = createEnrollmentCoordinator({store, keys, usbEnrollment, networkAllowed, settingTarget, statusV2,
       lanUsbIdentity: lanCandidate && networkAllowed ? selected.usbIdentity : undefined,
       lanPins: lanDiscovery && lanCandidate && networkAllowed ? openDeviceLanPins(root, selected.usbIdentity) : undefined,
       openSession(options) {
@@ -95,8 +144,19 @@ export function createDeviceEnrollmentOwner(directory, {usbEnrollment = false, s
       return openPeer(root, peer, openTty)(options);
     }});
   } catch (error) { untrack?.(); store.close(); throw error; }
-  return {status: owner.status, command: owner.command, ...(owner.network ? {network: owner.network, weather: owner.weather} : {}),
+  let disposed = false;
+  const managedFirmware = statusV2 && sharedUsb && selected?.mode === 'usb';
+  const firmware = manageDesktopRelease(() => openDesktopFirmware({root, peer: selected, store, keychain: keys, openTty, firmwareTarget,
+      allowed: () => {
+        const binding = owner.status();
+        return !disposed && binding.phase === 'bound' && !binding.busy && desktopUsbStatus().sameUsbTarget === true;
+      }}));
+  return {...(managedFirmware ? firmware : {}), status: owner.status, command: owner.command, ...(owner.network ? {network: owner.network, weather: owner.weather, sound: owner.sound, panel: owner.panel, clock: owner.clock, settingsOnline: owner.settingsOnline} : {}),
     ...(owner.lanArm ? {lanArm: owner.lanArm, lanDisableDiscovery: owner.lanDisableDiscovery, lanUsbIdentity: selected.usbIdentity} : {}),
     ...(owner.lanLoad ? {lanLoad: owner.lanLoad} : {}),
-    async close() { try { await owner.close(); } finally { untrack?.(); store.close(); } }};
+    async close() {
+      disposed = true;
+      try { await firmware.close(); }
+      finally { try { await owner.close(); } finally { untrack?.(); store.close(); } }
+    }};
 }

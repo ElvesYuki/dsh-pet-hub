@@ -1,3 +1,4 @@
+import {deviceLayouts} from './device-layout.mjs';
 import {requireThat} from '../core/protocol.mjs';
 
 const flows = ['standby', 'charging', 'discharging', 'unknown'];
@@ -46,4 +47,15 @@ export function decodeStatusFields(bytes, prefix) {
 export function decodeStatusV2(bytes) {
   validStatus(bytes[0] === 2 && bytes.length >= 6 && bytes.length <= 68 && (bytes[4] & ~3) === 0);
   return {...decodeStatusFields(bytes, 5), busy: Boolean(bytes[4] & 1), selected: Boolean(bytes[4] & 2)};
+}
+
+/** Management extension, negotiated by authenticated TCP or explicitly tagged USB. */
+export function decodeManagedStatus(bytes) {
+  validStatus(bytes[0] === 3 && bytes.length >= 10 && bytes.length <= 68 && !(bytes[4] & ~3));
+  const layout = Object.keys(deviceLayouts).find(key => deviceLayouts[key].id === bytes[5]);
+  const entry = deviceLayouts[layout];
+  validStatus(entry && entry.slotBytes === bytes[6] * 1048576 && entry.format === bytes[7] &&
+    (!(bytes[8] & 192) || layout === 'shared') && (!(bytes[8] & 128) || (bytes[8] & 64)));
+  return {...decodeStatusFields(bytes, 9), busy: Boolean(bytes[4] & 1), selected: Boolean(bytes[4] & 2),
+    layout, slotBytes: entry.slotBytes, format: entry.format, features: bytes[8]};
 }

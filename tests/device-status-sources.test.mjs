@@ -12,6 +12,12 @@ const identity = 'fixture';
 const device = {version: '0.1.29', slot: 'ota_0'};
 const status = {schema: 1, ...device};
 
+test('daily animation controls precede maintenance without hiding it', () => {
+  const h = (tag, props, ...children) => ({tag, ...props, children});
+  const page = renderDesktopDevice(h, {card: {source: 'tcp'}, motion: 'motion', maintenance: 'maintenance'});
+  assert.deepEqual(page.children.slice(1, 4).map(child => child.tag ?? child), ['article', 'motion', 'maintenance']);
+});
+
 test('battery icon shows USB inside the battery and marks only fresh readings below 20%', () => {
   const h = (tag, props, ...children) => ({tag, ...props, children});
   const find = (node, className) => node?.className === className ? node :

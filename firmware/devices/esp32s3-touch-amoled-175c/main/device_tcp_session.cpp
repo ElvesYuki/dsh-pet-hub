@@ -12,7 +12,8 @@ Part part(Bytes bytes) { return {bytes.data(), bytes.size()}; }
 Part label(const char *text) { return {reinterpret_cast<const uint8_t *>(text), std::strlen(text)}; }
 bool nonzero(Bytes bytes) { return std::any_of(bytes.begin(), bytes.end(), [](uint8_t b) { return b != 0; }); }
 bool authenticated(Kind kind) {
-  return kind == Kind::ready || kind == Kind::control || kind == Kind::status || kind == Kind::status_ack;
+  return kind == Kind::ready || kind == Kind::control || kind == Kind::status || kind == Kind::status_ack ||
+         kind == Kind::setting || kind == Kind::setting_reply;
 }
 
 psa_key_attributes_t attributes(psa_key_type_t type, psa_algorithm_t alg, psa_key_usage_t usage) {
@@ -125,7 +126,7 @@ bool Session::start(const Identity &identity, const Key &device_key, uint64_t bo
   }
   put64(hello_.data() + 88, boot);
   std::copy(point.begin(), point.end(), hello_.begin() + 128);
-  hello_[193] = push_capability;
+  hello_[193] = port_.firmware_capable() ? (vp8_status::managed ? 60 : 28) : port_.settings_capable() ? 12 : push_capability;
   auto out = pending_.begin(Kind::device_hello, hello_.size());
   std::copy(hello_.begin(), hello_.end(), out.begin());
   controller_key_ = identity.controller_key;
@@ -136,7 +137,7 @@ bool Session::start(const Identity &identity, const Key &device_key, uint64_t bo
 }
 
 bool Session::hub_auth(Bytes p) {
-  if (p[97] != push_mode || latest_session_ == UINT32_MAX || !nonzero(p.first(32)) ||
+  if (p[97] != (port_.firmware_capable() ? (vp8_status::managed ? 6 : 5) : port_.settings_capable() ? 4 : push_mode) || latest_session_ == UINT32_MAX || !nonzero(p.first(32)) ||
       !crypto::sha256({hello_, part(p.first(auth_prefix_size))}, transcript_)) return false;
   Signature sig{};
   std::copy_n(p.begin() + auth_prefix_size, sig.size(), sig.begin());
@@ -182,10 +183,18 @@ bool Session::receive_record(Kind kind, Bytes frame, uint64_t now) {
   const auto data = frame.subspan(header_size);
   if (state_ == State::auth) return kind == Kind::hub_auth && hub_auth(data);
   if (state_ == State::finish) return kind == Kind::hub_finish && finish(data, now);
-  if ((kind != Kind::control && kind != Kind::status_ack) || rx_ == UINT32_MAX ||
+  if ((kind != Kind::control && kind != Kind::status_ack && !(kind == Kind::setting && port_.settings_capable())) || rx_ == UINT32_MAX ||
       !verify_record(kind, frame, rx_ + 1, to_device_.bytes))
     return false;
   ++rx_;
+  if (kind == Kind::setting) {
+    Setting request{};
+    std::copy_n(data.begin() + 4, request.size(), request.begin());
+    const auto id = u32(request.data());
+    if (!id || id <= last_setting_ || !port_.queue_setting(request)) return false;
+    last_setting_ = id;
+    return true;
+  }
   if (kind == Kind::status_ack) {
     const auto session = u32(data.data() + 4);
     const auto sequence = u32(data.data() + 8);
@@ -238,6 +247,11 @@ bool Session::next(Packet &packet, uint64_t now) {
     close();
     return false;
   }
+  if (const auto receipt = port_.take_setting_reply()) {
+    if (send(packet, Kind::setting_reply, *receipt)) return true;
+    close();
+    return false;
+  }
   const auto reply = port_.pop();
   if (!reply) return false;
   vp8_control::Frame frame{};
@@ -257,6 +271,6 @@ void Session::close() {
   crypto::erase(to_device_.bytes);
   crypto::erase(to_hub_.bytes);
   device_key_ = nullptr;
-  rx_ = tx_ = sent_status_ = acked_status_ = 0;
+  rx_ = tx_ = last_setting_ = sent_status_ = acked_status_ = 0;
 }
 } // namespace vp8_lan

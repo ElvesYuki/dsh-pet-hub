@@ -60,34 +60,55 @@ export function openDshTaskSource(sessionId, readState, readEvents, {now} = {}) 
 
 /** Sample the host's running sessions without adding a subscription or activating agents. */
 export function openDshTaskAggregate(sessionId, list, readState, readEvents, {now = () => performance.now()} = {}) {
-  const aggregate = createTaskStateAggregate(sessionId);
+  const aggregate = createTaskStateAggregate(sessionId, {terminalBatches: true, now});
   let readers = new Map(), refreshAt = 0;
   return {async read({signal}) {
     signal.throwIfAborted();
     if (!readers && now() < refreshAt) throw Error('dsh_task_list_unavailable');
     try {
-      if (now() >= refreshAt) {
+      const refreshed = now() >= refreshAt;
+      const retiring = [];
+      if (refreshed) {
         const {items} = await list({}, signal);
         signal.throwIfAborted();
         if (!Array.isArray(items)) throw Error('dsh_task_list');
-        const active = new Map();
+        const active = new Map(), idle = new Set();
         for (const item of items) {
           if (typeof item?.running !== 'boolean') throw Error('dsh_task_list');
-          if (!item.running) continue;
           const id = item.sessionId;
+          if (!item.running) {
+            if (readers?.get(id)?.active) idle.add(id);
+            continue;
+          }
           if (!isPetSessionId(id) || active.has(id) || active.size >= 16) throw Error('dsh_task_list');
-          active.set(id, readers?.get(id) ?? openDshTaskSource(id, readState, readEvents, {now}));
+          active.set(id, readers?.get(id) ?? {reader: openDshTaskSource(id, readState, readEvents, {now}), active: false});
+        }
+        for (const [id, entry] of readers ?? []) {
+          if (!entry.active || active.has(id)) continue;
+          if (!idle.has(id) || active.size + retiring.length >= 16) throw Error('dsh_task_list_changed');
+          retiring.push(entry);
         }
         readers = active;
         refreshAt = now() + 3000;
       }
       const states = [];
-      for (const reader of readers.values()) states.push((await reader.read({signal})).state);
+      for (const entry of readers.values()) {
+        const {state} = await entry.reader.read({signal});
+        const terminal = state === 'success' || state === 'error';
+        if (!terminal || entry.active) states.push(state);
+        entry.active = state !== null && !terminal;
+      }
+      for (const entry of retiring) {
+        const {state} = await entry.reader.read({signal});
+        if (state !== null && state !== 'success' && state !== 'error') throw Error('dsh_task_list_changed');
+        states.push(state);
+      }
       signal.throwIfAborted();
-      return aggregate(states);
+      return aggregate(states, refreshed && readers.size === 0);
     } catch (error) {
-      // A failed sample fences the cached cohort. Keep discovery rate bounded even on failure.
+      // A failed sample fences the cached cohort and its outcomes until fresh discovery.
       readers = null;
+      aggregate.reset();
       refreshAt = Math.max(refreshAt, now() + 3000);
       throw error;
     }

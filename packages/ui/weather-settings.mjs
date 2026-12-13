@@ -2,12 +2,12 @@ const weatherDeviceMessages = {
   saved: '天气地点已保存到设备。',
   cleared: '已清除天气地点。',
   unknown: '设备未确认写入。请先读取地点，再决定是否重新提交。',
-  busy: 'USB 或设备忙，请稍后再试。',
+  busy: '设备忙，请稍后再试。',
   invalid: '设备拒绝了地点配置。',
   storage_failed: '设备未能保存天气地点。',
   device_conflict: '当前 USB 设备与绑定目标不匹配。',
   no_reply: '设备未响应天气地点查询。',
-  unavailable: '无法读取天气地点，请确认设备绑定和 USB 连接。',
+  unavailable: '无法读取天气地点，请确认设备绑定与连接。',
   state_changed: '设备状态有变化，请重新读取地点。',
   backend_missing: '当前绑定插件版本未提供独立天气地点。',
   unauthorized: '当前页面无权操作天气地点，请重新打开设置页。',
@@ -16,15 +16,16 @@ const weatherSearchMessages = {loading: '正在查找城市…', empty: '没有�
   invalid: '请输入 2–80 个字符。', failed: '暂时无法搜索城市，请稍后再试。'};
 const placeCoordinates = place => `${(place.latitudeE4 / 10000).toFixed(4)}°, ${(place.longitudeE4 / 10000).toFixed(4)}°`;
 
-export function weatherSettingsFields(h, {capable, bound, blocked, device, lookup, search, choose, command}) {
+export function weatherSettingsFields(h, {capable, bound, lanSettings, blocked, device, lookup, search, choose, command}) {
   const status = device?.result?.status;
   const supported = capable && !['unsupported', 'backend_missing'].includes(status);
   const readable = capable && bound && !blocked;
-  const writable = readable && supported && !device?.needsReadback;
+  const writable = readable && supported && (!lanSettings || Boolean(device?.info)) && !device?.needsReadback;
   const button = (label, onClick, disabled, tone) => h('button', {type: 'button', onClick, disabled,
     className: tone ? 'pet-device-btn pet-device-btn-' + tone : 'pet-device-btn'}, label);
   return h('section', {'aria-label': '天气地点', className: 'pet-device-panel'},
     h('h4', {className: 'pet-device-section-title'}, '天气地点'),
+    capable && bound ? h('small', null, lanSettings ? '通过已认证局域网读写。请先读取设备地点。' : '通过 USB 读写') : null,
     capable ? h('form', {onSubmit: event => {
       event.preventDefault();
       return search(event.currentTarget.elements.namedItem('city').value);

@@ -1,5 +1,7 @@
 import {makeClientFactory} from './client.mjs';
 import {makeDesktopDevicePage} from '../../packages/ui/device-settings-page.mjs';
+import {makeDeviceControls} from '../../packages/ui/device-controls.mjs';
+import {makeDeviceMaintenance} from '../../packages/ui/device-maintenance.mjs';
 import {makeTaskSourceSettings} from '../../packages/ui/task-source-settings.mjs';
 
 async function desktopSettingsReply(response) {
@@ -54,13 +56,33 @@ export function makeCombinedDesktopClientFactory() {
         network: requestDesktopNetwork,
         searchWeather: (name, signal) => request('enrollment/weather-search', signal, {name}),
         weather: async (body, signal) => desktopSettingsReply(await fetchDesktop('enrollment/weather', signal, body)),
+        Controls: makeDeviceControls(React, {
+          binding: signal => request('enrollment/status', signal),
+          async command(route, input, signal, file) {
+            if (!file) return desktopSettingsReply(await fetchDesktop('enrollment/' + route, signal, input));
+            const meta = new TextEncoder().encode(JSON.stringify(input)), size = new Uint8Array(2);
+            new DataView(size.buffer).setUint16(0,meta.length);
+            return desktopSettingsReply(await fetch('/api/pet-hub-enrollment/resource', {
+              method:'POST', credentials:'same-origin', cache:'no-store', signal,
+              headers:{'Content-Type':'application/octet-stream','X-Pet-Hub':'1'}, body:new Blob([size,meta,file]),
+            }));
+          },
+        }),
+        Maintenance: makeDeviceMaintenance(React, {
+          binding: signal => request('enrollment/status', signal),
+          clock: async (body, signal) => desktopSettingsReply(await fetchDesktop('enrollment/clock', signal, body)),
+          firmware: (body, signal) => request(body ? 'enrollment/firmware' : 'enrollment/firmware-status', signal, body),
+        }),
         TaskSources: makeTaskSourceSettings(React, {
+          preview: (body, signal) => request('task-source/preview', signal, body),
           async status(signal) {
             const response = await fetchDesktop('task-source/status', signal);
             if (response.status === 404) return null;
             if (!response.ok) throw Error('task_source_unavailable');
             return response.json();
           },
+          actions: (body, signal) => request('task-source/actions', signal, body),
+          triggers: (body, signal) => request('task-source/triggers', signal, body),
           select: (body, signal) => request('task-source/select', signal, body),
         }),
       });

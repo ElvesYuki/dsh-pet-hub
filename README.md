@@ -2,15 +2,29 @@
 
 管理端和 1.75C-EN 圆屏固件在同一仓库开发。固件入口位于 `firmware/`，画布规格位于 `media/profiles/`，两端共用协议文档与字节向量。原固件仓保留为迁移前回退依据。 [固件构建与测试](firmware/README.md) · [设备协议](docs/protocol/firmware/README.md)
 
-本机正式留驻组合为日常 DSH Hub `0.0.13` 与圆屏 `0.1.46`／`ota_0`。圆屏已通过首启、原绑定和认证 TCP 心跳复核，`0.1.45`／`ota_1` 留作直接回退。Hub `0.0.12` 包及原配置已备份。此前 `0.1.45` 已验证纯电池冷启动，实际换 IP 待验。电池图标以内部闪电表示 USB 供电、低于 20% 用黄色。[Hub 换装与回退](docs/context/plans/task-source-aggregation.md#日常-dsh-验收) · [圆屏版本](firmware/README.md#当前正式留驻版)
+[工作区基线与恢复](docs/context/plans/workspace-baseline.md) · 2026-12-12 用户确认圆屏 `0.1.63` 鱼缸真机验收通过，可正常使用。
+
+本机日常 DSH Desktop `0.3.0-rc.1` 使用 [Hub `0.0.25`](docs/context/plans/desktop-controls.md)。圆屏当前版本、启动槽与回退记录见[当前系统](docs/context/current-system.md)。[Hub 验证与回退](docs/context/plans/dsh-aggregate-outcome.md)
+
+[圆屏产品路线图 0.3.16–0.5.0](docs/context/plans/roadmap.md#圆屏产品路线图) · [DSH Pet、Muse Charm 与 Apple Watch 交互调研](docs/reports/2026-12-12-round-interaction-research.md)
+
+[24 MiB 通用资源布局](docs/context/plans/round-resources.md) 已通过真机启动验证。两份目录各支持 512 项，当前使用 56 项，扣除更新预留后余 1,076 KiB。
+
+蜂巢「音乐」可本地播放《林间》《晚风》与 8 秒《静音》，支持暂停续播、切歌及实体键调音量。[播放器与验证](docs/context/plans/round-pet-music.md)
+
+圆屏已支持按住录音、松手回听。0.1.54 采用微雪同板示例的 24 dB 麦克风输入增益，可经 USB 为下一次手动录音开启等长静音对照。[录音方案与验收](docs/context/plans/round-pet-voice.md)
+
+设备页「动画联动」可按来源勾选触发时机，并为每个状态选择本次连接已显示过的任务动画。最近联动显示受理、首帧结果及耗时。[动作选择](docs/context/plans/task-motion-actions.md) · [联动回执](docs/context/plans/task-playback-feedback.md)
+
+设备页已配置签名发布源，旧布局的局域网写槽和重启回查已通过真机验证。当前发布源未切换到新布局，禁止跨布局推送。断网转 USB、纯电池升级及掉电回退待验。[升级说明](docs/context/plans/automatic-firmware-update.md#首次局域网升级结果)
 
 VP8 主动状态使用 Status v2，设备每 3 秒上报。隔离真机已通过实体拔插、纯电池 TCP、受控失联后切 USB、重连停 USB，以及配网和升级前只读串口交接。AP 物理断网和 OTA 写入另行验收。[真机验证](docs/reports/2026-11-20-vp8-0133-live.md)
 
 圆屏 `0.1.46` 经 Bonjour 和认证 TCP 通过常规 DSH 联动。思考、工作、等待、持续整理和完成均收到设备首帧。受控断链后旧工作动作未补播，新回合可正常联动。此前单项实测也确认了自动待机可提前让出。[真机复验](docs/reports/2026-11-25-dsh-motion-discovery.md#正式版常规联动触摸和重连)
 
-设备页已有「动画联动」入口，当前关闭。DSH 随包控制器通过六档验证。已在 Codex App 审阅项目 Hook，真实 Local 聊天经隔离 Hub 路由读到思考、工作、整理和空闲，等待审批有随包引擎验证。Codex 的明确完成与出错仍由已配置的 App Server 读取。日常 Codex 来源待配置，App 重启及圆屏联调待验。[Codex App 验证](docs/reports/2026-11-20-vp8-codex-app-hooks.md#真实-local-聊天)
+设备页「动画联动」当前保留「DSH → 全部对话」。DSH 随包控制器通过六档验证。项目 Hook 已由用户审阅并接到日常 Hub，Codex 的指定对话和全部对话可选。真实 Local 单聊已在隔离 Hub 验证思考、工作、整理和空闲。Codex 的明确完成与出错仍由已配置的 App Server 读取。App 重启、日常双聊及圆屏联调待验。[日常 Codex 接入](docs/context/plans/vp8-codex-app-hooks.md#日常接入验证)
 
-日常 Hub 的动画联动可选择「指定对话」或「全部对话」。DSH 聚合当前宿主可见的活跃会话，配置 Hook 端点后 Codex 可聚合已授权项目的本地对话。全部模式通过现有 TCP `Play` 驱动圆屏，实际多对话与低亮度唤醒待验。[聚合契约](docs/context/plans/task-source-aggregation.md)
+日常 Hub 的动画联动可选择「指定对话」或「全部对话」。DSH 双对话聚合和低亮度圆屏唤醒已通过真机验收。Codex 可聚合已授权项目的本地对话，实际多对话和首帧待验。[DSH 真机结果](docs/context/plans/task-source-aggregation.md#dsh-真机结果)
 
 设备管理源码按状态、连接、登记、播放和界面职责命名。新桌面候选构建输出为 `dist-desktop/`，管理端新配置和板端协议的对应关系集中在文档。[命名与构建](docs/context/plans/device-code-naming.md) · [固件命名交接](docs/protocol/device-naming-firmware-handoff.md)
 

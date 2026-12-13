@@ -59,7 +59,7 @@ export function desktopDeviceCard({binding, query, bindingError, queryError, bat
   return {
     label: flags[status] ?? (bindingError ? '绑定服务暂不可用' : '正在读取绑定状态'),
     evidence: status === 'bound' ? (binding.deviceChecked === true ?
-      '本次已从设备核对持久绑定' : '本次尚未从设备核对') : null,
+      '本次已从设备核对持久绑定' : '本次尚未通过 USB 验证绑定') : null,
     issue: issues[binding?.issue] ?? null, source, lastHeartbeatAt, queryStatus, conflict, device, queryResult, enrollment,
     batteryAvailable, batteryIndependent: !tcp && batteryAvailable && q.sameUsbTarget !== true,
     batteryStatus: tcp ? (tcp.battery ? 'ok' : 'not_reported') : batteryView?.status,
@@ -302,11 +302,20 @@ export function makeDesktopDevicePage(React, transport) {
     const networkFields = transport.network && bound ? wifiSettingsFields(h, {network, blocked,
       capable: view.binding.networkAvailable === true, command: networkCommand}) : null;
     const weatherFields = transport.weather && (view.binding?.weatherAvailable || bound) ?
-      weatherSettingsFields(h, {capable: view.binding.weatherAvailable === true, bound, blocked,
+      weatherSettingsFields(h, {capable: view.binding.weatherAvailable === true, bound, blocked, lanSettings: view.binding.lanSettings,
         device: weather, lookup, search: searchWeather, command: weatherCommand,
         choose: place => setView(old => old.weatherLookup?.places?.includes(place) ?
           {...old, weatherLookup: {...old.weatherLookup, selected: place}} : old)}) : null;
-    return renderDesktopDevice(h, {card, sending, command, commandError: view.commandError,
-      network: networkFields, weather: weatherFields, motion: transport.TaskSources ? h(transport.TaskSources) : null});
+    const tcp = card.source === 'tcp';
+    const live = !card.conflict && !view.queryError && (tcp ||
+      (view.query?.update?.sameUsbTarget === true && view.query.update.usbPresent !== false && view.query.update.usbDevice))
+      ? card.device : null;
+    const controls = group => bound && transport.Controls ? h(transport.Controls, {
+      key:[view.binding.instanceId,group,card.source,live?.features].join('/'),
+      group,binding:view.binding,features:live?.features,blocked,tcp}) : null;
+    return renderDesktopDevice(h, {tab:view.tab, chooseTab:tab => setView(old => ({...old, tab})),
+      controls:bound ? controls : null, card, sending, command, commandError: view.commandError,
+      maintenance: bound && transport.Maintenance ? h(transport.Maintenance, {key: view.binding.instanceId,
+        binding: view.binding, live:view.binding.firmwareAvailable ? live : null, blocked, readBlocked: sending || view.binding.busy || card.conflict}) : null, network: networkFields, weather: weatherFields, motion: transport.TaskSources ? h(transport.TaskSources) : null});
   };
 }

@@ -1,3 +1,4 @@
+import {layoutFields} from './device-layout.mjs';
 import {lstatSync} from 'node:fs';
 import {createDesktopBatterySampler} from './usb-battery-sampler.mjs';
 import {createDeviceTelemetry} from './device-telemetry.mjs';
@@ -43,7 +44,7 @@ export function createDesktopStatusSources({usbIdentity, lifetime, usbStatus, us
     if (networkStatus) return {networkStatus};
     if (push) {
       const {usbPresent, status} = push.snapshot();
-      const usbDevice = status && {version: status.version, slot: status.slot, busy: status.busy, selected: status.selected};
+      const usbDevice = status && {...layoutFields(status), version: status.version, slot: status.slot, busy: status.busy, selected: status.selected};
       return {usbPresent, usbDevice};
     }
     const attachment = usbAttachment();

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "focus_menu_ui.h"
+#include "pixel_shift.h"
 
 namespace vp8_daily {
 // Local to the native 400px canvas. The DMA stripe adds the physical (33,33) offset.
@@ -14,12 +15,19 @@ class DesktopArc {
     compose_top();
   }
 
-  void update(DesktopStatus status, int remaining) {
+  bool update(DesktopStatus status, int remaining, int64_t now_us = 0) {
+    // Latch both offsets once for all DMA stripes, even with unchanged text.
+    const auto previous_top = top_shift_, previous_bottom = bottom_shift_;
+    const bool status_changed = status != status_;
+    top_shift_ = desktop_shift(3, now_us);
+    bottom_shift_ = desktop_shift(2, now_us);
+    bottom_shift_.y -= 3;
     if (status != status_) {
       status_ = status;
       compose_top();
     }
-    if (remaining == remaining_) return;
+    if (remaining == remaining_)
+      return status_changed || previous_top != top_shift_ || previous_bottom != bottom_shift_;
     remaining_ = remaining;
     bottom_.count = 0;
     if (remaining > 0) {
@@ -27,17 +35,32 @@ class DesktopArc {
       text(bottom_, {timer.data(), timer.size()}, -2 * countdown_advance, countdown_advance,
            13, FocusCanvas::mint, countdown_glyphs, countdown_scale, true);
     }
+    return true;
+  }
+
+  bool intersects(int first, int rows) const {
+    const auto hits = [&](const auto &layer, int dy) {
+      for (size_t i = 0; i < layer.count; ++i) {
+        const auto &s = layer.stamps[i];
+        if (s.y + dy < first + rows && s.y + dy + s.h > first) return true;
+      }
+      return false;
+    };
+    return hits(top_, top_shift_.y) || (remaining_ > 0 &&
+        (first + rows > progress_min_y + bottom_shift_.y || hits(bottom_, bottom_shift_.y)));
   }
 
   void draw(uint16_t *pixels, int stride, int first, int rows) const {
     FocusCanvas stripe{pixels, stride, first, rows};
-    top_.draw(stripe);
-    bottom_.draw(stripe);
+    top_.draw(stripe, top_shift_);
+    bottom_.draw(stripe, bottom_shift_);
+    first -= bottom_shift_.y;
     if (remaining_ <= 0 || first + rows <= progress_min_y || first > center + progress_radius + 1) return;
     constexpr int duration = FocusTimer::seconds_per_session;
     const int lit = std::min(remaining_, duration) * progress_width / duration;
     for (int i = 0; i < progress_width; ++i) {
-      stripe.box({center - progress_width / 2 + i, center + progress_[i] - 1, 1, 3},
+      stripe.box({center - progress_width / 2 + i + bottom_shift_.x,
+                  center + progress_[i] - 1 + bottom_shift_.y, 1, 3},
                  i < lit ? FocusCanvas::mint : FocusCanvas::track);
     }
   }
@@ -107,9 +130,10 @@ class DesktopArc {
       return swap(uint16_t(((a & 0xf7de) >> 1) + ((b & 0xf7de) >> 1) + (a & b & 0x0821)));
     }
 
-    void draw(FocusCanvas &stripe) const {
-      for (int i = std::max(0, stripe.first_ - y); i < std::min(h, stripe.end_ - y); ++i) {
-        auto *dest = stripe.pixels_ + (y + i - stripe.first_) * stripe.stride_ + x;
+    void draw(FocusCanvas &stripe, PixelOffset shift) const {
+      const int top = y + shift.y;
+      for (int i = std::max(0, stripe.first_ - top); i < std::min(h, stripe.end_ - top); ++i) {
+        auto *dest = stripe.pixels_ + (top + i - stripe.first_) * stripe.stride_ + x + shift.x;
         for (uint64_t bits = coverage.back()[i]; bits; bits &= bits - 1) dest[std::countr_zero(bits)] = ink;
         for (int level = 0; level < 3; ++level) {
           for (uint64_t bits = coverage[level][i]; bits; bits &= bits - 1) {
@@ -135,8 +159,8 @@ class DesktopArc {
         ++count;
     }
 
-    void draw(FocusCanvas &stripe) const {
-      for (size_t i = 0; i < count; ++i) stamps[i].draw(stripe);
+    void draw(FocusCanvas &stripe, PixelOffset shift) const {
+      for (size_t i = 0; i < count; ++i) stamps[i].draw(stripe, shift);
     }
   };
 
@@ -233,6 +257,7 @@ class DesktopArc {
          telemetry_glyphs, telemetry_scale);
   }
 
+  PixelOffset top_shift_{}, bottom_shift_{};
   DesktopStatus status_{};
   int remaining_{};
   Layer<20> top_;

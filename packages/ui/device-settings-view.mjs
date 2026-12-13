@@ -38,7 +38,7 @@ function powerDetails(h, card) {
   const charging = sample?.present && sample.usbPower && (sample.phase === 'full' ? '已充满' :
     sample.flow === 'charging' ? '充电中' : sample.flow === 'unknown' ? '未知' : '未充电');
   return h('div', {className: 'pet-device-stack', 'aria-label': '电池'},
-    h('dl', {className: 'pet-device-fields pet-device-power'}, batteryMetric(h, sample, card.batteryStale),
+    !sample && status ? null : h('dl', {className: 'pet-device-fields pet-device-power'}, batteryMetric(h, sample, card.batteryStale),
       sample ? definition(h, '供电', card.batteryStale ? '待更新' : supply) : null,
       charging && !card.batteryStale ? definition(h, '充电状态', charging) : null),
     card.batteryStale && sample ? h('p', {className: 'pet-device-text-muted'}, '上次读取，当前读数待更新。') : null,
@@ -59,7 +59,7 @@ function sensorDetails(h, card) {
     card.sensorStale && sensors ? h('p', {className: 'pet-device-text-muted'}, '显示上次的传感器读数。') : null);
 }
 
-export function renderDesktopDevice(h, {card, sending, command, commandError, network, weather, motion}) {
+export function renderDesktopDevice(h, {card, sending, command, commandError, network, weather, motion, maintenance, tab, chooseTab, controls}) {
   const blocked = sending || card.busy;
   const enrollFirst = card.enrollment && card.enrollment[1] !== 'verify';
   const button = (label, operation, disabled, primary = false) => h('button', {type: 'button', disabled,
@@ -75,6 +75,23 @@ export function renderDesktopDevice(h, {card, sending, command, commandError, ne
   const conflict = card.conflict ? h('p', {className: 'pet-device-alert'}, '绑定与查询的 USB 设备不同。查询结果暂不显示。') : null;
   const issue = card.issue ? h('p', {className: 'pet-device-alert'}, card.issue) : null;
 
+  const internet = network || weather ? h('div', {className:'pet-device-settings'}, network, weather) : null;
+  const sensors = battery ? sensorDetails(h, card) : null;
+  const groups = controls && chooseTab ? [
+    ['联动', motion],
+    ['设备', controls('sound'), controls('display'), controls('sleep'), controls('wake'), sensors],
+    ['娱乐', controls('music'), controls('toys')],
+    ['资源', controls('resources')],
+    ['系统', maintenance, internet],
+  ].filter(([, ...parts]) => parts.some(Boolean)) : null;
+  const selected = groups?.some(([name]) => name === tab) ? tab : groups?.[0]?.[0];
+  const content = groups?.length ? [
+    h('nav', {className:'pet-device-nav','aria-label':'设备管理分类'},
+      ...groups.map(([name]) => h('button', {key:name,type:'button', 'aria-pressed':selected === name,
+        onClick:()=>chooseTab(name)},name))),
+    ...groups.map(([name,...parts]) => h('div', {className:'pet-device-stack',key:name,hidden:selected !== name}, ...parts)),
+  ] : [motion, maintenance, internet, sensors];
+
   return h('section', {'aria-label': '桌面宠物设备', className: 'pet-device-page'},
     h('style', null, deviceSettingsStyle),
     h('article', {className: 'pet-device-panel pet-device-overview'},
@@ -86,22 +103,21 @@ export function renderDesktopDevice(h, {card, sending, command, commandError, ne
           h('span', {className: 'pet-device-source', 'data-source': card.source}, deviceSources[card.source]),
           heartbeat ? h('span', {className: 'pet-device-text-muted'}, '最后心跳 ',
             h('time', {dateTime: heartbeat.toISOString()}, heartbeatTime.format(heartbeat))) : null)),
-      h('div', {className: 'pet-device-binding', role: 'status'},
-        h('strong', null, card.label),
-        card.evidence ? h('span', {className: 'pet-device-text-muted'}, card.evidence) : null),
       battery ? powerDetails(h, card) : null,
       queryDescription || conflict || issue ? h('div', {className: 'pet-device-feedback', role: 'status'},
         queryDescription, conflict, issue) : null,
       commandError ? h('p', {className: 'pet-device-alert', role: 'alert'}, commandError) : null,
-      h('div', {className: 'pet-device-actions'},
-        ...(enrollFirst ? [bindButton, queryButton] : [queryButton, bindButton]),
-        card.canCancel ? button('停止等待', 'cancel', sending) : null),
+      h('div', {className: 'pet-device-head pet-device-toolbar'},
+        h('div', {className: 'pet-device-binding', role: 'status'},
+          h('strong', null, card.label),
+          card.evidence ? h('span', {className: 'pet-device-text-muted'}, card.evidence) : null),
+        h('div', {className: 'pet-device-actions'},
+          ...(enrollFirst ? [bindButton, queryButton] : [queryButton, bindButton]),
+          card.canCancel ? button('停止等待', 'cancel', sending) : null)),
       independent ? h('section', {'aria-label': 'USB 查询结果', className: 'pet-device-unverified'},
         h('h4', {className: 'pet-device-section-title'}, 'USB 查询结果'),
         h('p', {className: 'pet-device-text-muted'}, '与绑定目标的关系待核对。'),
         card.batteryIndependent ? powerDetails(h, card) : null,
         card.batteryIndependent ? sensorDetails(h, card) : null) : null),
-    network || weather ? h('div', {className: 'pet-device-settings'}, network, weather) : null,
-    motion,
-    battery ? sensorDetails(h, card) : null);
+    ...content);
 }

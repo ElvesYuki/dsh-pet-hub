@@ -1,4 +1,6 @@
 #include "playback_control_policy.h"
+#include "sleep_wake.h"
+#include "feeding.h"
 
 #include <cassert>
 #include <vector>
@@ -16,9 +18,110 @@ void reply(Control &model, Kind kind, Ticket ticket, uint32_t value = 0) {
   const Message expected{kind, ticket, value};
   assert(model.pop() == expected);
 }
+
+// Feed real control frames to the scheduler while the local sleep sequence owns the screen.
+void sleep_task(unsigned arrival, vp8_daily::Input local_wake, bool expire, bool disconnect) {
+  using namespace vp8_daily;
+  Playback player;
+  auto &link = player.control();
+  const Ticket work{1, 2, 0, 2};
+  assert(link.begin_verified(1, 0));
+  const Ticket ping{1, 1, 0, 0};
+  assert(link.receive(frame(Kind::ping, ping), 1));
+  reply(link, Kind::pong, ping);
+  assert(!link.waiting());
+
+  std::vector<unsigned> clips;
+  Input pending = Input::none;
+  unsigned ends = 0;
+  const auto outcome = play_sleep_cycle([&](unsigned index, bool yield_to_task) {
+    clips.push_back(index);
+    assert(clips.size() <= 4);
+    if (index == sleep_loop_index && clips.size() == 2) return true;
+    if (index != arrival) {
+      if (index == sleep_loop_index) pending = local_wake;
+      return true;
+    }
+    assert(link.receive(frame(Kind::play, work, 1500), 100));
+    reply(link, Kind::accepted, work);
+    if (index == sleep_end_index) {
+      assert(ends == 1 && yield_to_task);
+      assert(!player.should_yield(200, true, yield_to_task));
+      if (disconnect) link.close();
+      if (player.should_yield(expire ? 1600 : 300, false, yield_to_task)) pending = Input::control_ready;
+    } else {
+      assert(!yield_to_task && link.tick(300) && link.waiting());
+      pending = Input::wake_external;
+    }
+    return true;
+  }, [&] { auto input = pending; pending = Input::none; return input; },
+  [&](Input) { ++ends; });
+  assert(ends == 1);
+  std::vector<unsigned> expected{sleep_start_index};
+  if (arrival != sleep_start_index) expected.insert(expected.end(), 2, sleep_loop_index);
+  if (arrival == sleep_end_index) expected.push_back(sleep_end_index);
+  assert(clips == expected);
+  if (expire || disconnect) {
+    assert(outcome == Input::none && !player.claim(1601, false));
+    if (expire) reply(link, Kind::expired, work);
+    assert(!player.first_dma(work, 1602) && !link.pop());
+    return;
+  }
+  assert(outcome == (arrival == sleep_end_index ? Input::control_ready : Input::wake_external));
+  assert(player.claim(310, false) == work && !link.pop());
+  assert(player.first_dma(work, 500));
+  reply(link, Kind::presented, work, 1);
+}
+
+void meal_task(unsigned arrival, bool expire) {
+  using namespace vp8_daily;
+  Playback player;
+  auto &link = player.control();
+  const Ticket work{1, 1, 0, 2};
+  assert(link.begin_verified(1, 0));
+  bool received = false;
+  Input input = Input::none;
+  const auto result = play_meal([&](unsigned index) {
+    if (index != arrival) {
+      assert(index == expect_meal_index);
+      input = Input::feed_tap;
+      return true;
+    }
+    if (received) return true; // A timed-out request cannot interrupt the next waiting loop.
+    received = true;
+    assert(link.receive(frame(Kind::play, work, 500), 100));
+    reply(link, Kind::accepted, work);
+    assert(!player.first_dma(work, 150) && !link.pop());
+    assert(!player.should_yield(200, true, true));
+    if (player.should_yield(expire ? 600 : 300, false, true)) input = Input::control_ready;
+    return true;
+  }, [&] { const auto value = input; input = Input::none; return value; });
+  assert(received);
+  if (expire) {
+    assert(result == Input::none && !player.claim(601, false));
+    reply(link, Kind::expired, work);
+  } else {
+    assert(result == Input::control_ready && player.claim(310, false) == work);
+    assert(!link.pop() && player.first_dma(work, 400));
+    reply(link, Kind::presented, work, 1);
+  }
+  assert(!link.pop());
+}
 } // namespace
 
 int main() {
+  using vp8_daily::Input;
+  for (const auto stage : {vp8_daily::expect_meal_index, vp8_daily::eat_meal_index}) {
+    meal_task(stage, false);
+    meal_task(stage, true);
+  }
+  sleep_task(vp8_daily::sleep_start_index, Input::none, false, false);
+  sleep_task(vp8_daily::sleep_loop_index, Input::none, false, false);
+  sleep_task(vp8_daily::sleep_end_index, Input::wake_touch, false, false);
+  sleep_task(vp8_daily::sleep_end_index, Input::wake_lift, false, false);
+  sleep_task(vp8_daily::sleep_end_index, Input::wake_touch, true, false);
+  sleep_task(vp8_daily::sleep_end_index, Input::wake_lift, false, true);
+
   const Ticket wave{1, 1, 0, 4}, happy{1, 2, 0, 57}, ping{1, 3, 0, 0};
   const auto wave_frame = frame(Kind::play, wave, 500);
   const Frame golden{'V','P','C','1',1,1,0,0,1,0,0,0,1,0,0,0,0,0,4,0,0xf4,1,0,0};

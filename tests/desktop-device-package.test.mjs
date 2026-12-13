@@ -90,6 +90,19 @@ test('animation settings choose all conversations without a session ID', () => {
       return [formState[index] ?? initial, value => { formState[index] = value; }];
     },
   }, {});
+  view.playback = {action: 2, phase: 'presented', firstFrameMs: 423};
+  assert.ok(nodes(component()).includes('最近联动 · 工作 · 首帧已显示（423 ms）'));
+  view.playback = {action: 2, phase: 'accepted'};
+  assert.ok(nodes(component()).includes('最近联动 · 工作 · 圆屏已受理'));
+  view.readFailed = true;
+  const unavailable = nodes(component()).filter(item => typeof item === 'string').join('');
+  assert.match(unavailable, /联动状态读取失败/);
+  assert.doesNotMatch(unavailable, /当前空闲|圆屏已受理/);
+  delete view.readFailed;
+  const recovered = nodes(component());
+  assert.ok(recovered.includes('Codex（本机） · 当前空闲'));
+  assert.ok(recovered.indexOf('最近联动 · 工作 · 圆屏已受理') < recovered.findIndex(item => typeof item.tag === 'function'));
+  delete view.playback;
   const form = nodes(component()).find(item => typeof item.tag === 'function');
   let saved;
   formState = [];
@@ -104,10 +117,36 @@ test('animation settings choose all conversations without a session ID', () => {
   const all = render();
   assert.equal(nodes(all).filter(item => item.tag === 'input').length, 0);
   assert.equal(button(all, '保存来源').props.disabled, false);
-  all.props.onSubmit({preventDefault() {}});
+  nodes(all).find(item => item.tag === 'form').props.onSubmit({preventDefault() {}});
   assert.deepEqual(saved, {instance: 'panel', revision: 'initial', source: 'codex', sessionId: '', scope: 'all'});
   nodes(all).find(item => item.tag === 'select' && item.props.value === 'codex').props.onChange({target: {value: 'dsh'}});
   assert.equal(nodes(render()).filter(item => item.tag === 'select').length, 1);
+});
+
+test('trigger form submits only visible unchecked stages and guards both revisions', () => {
+  const view = {source: 'dsh', scope: 'all', sessionId: '', instance: 'panel', revision: 'source',
+    aggregateSources: ['dsh'], available: ['off', 'dsh'], status: 'ready',
+    triggers: {available: ['thinking', 'working', 'waiting', 'result', 'success', 'error'], disabled: ['thinking'], revision: 'preferences'}};
+  let screen = 'panel', muted = ['thinking'];
+  const Settings = makeTaskSourceSettings({Fragment: 'fragment', createElement: (tag, props, ...children) => ({tag, props, children}),
+    useEffect() {}, useRef() {}, useState(initial) {
+      if (screen === 'triggers') return [muted, update => { muted = update(muted); }];
+      return [screen === 'panel' && initial === null ? view : initial, () => {}];
+    }}, {});
+  const source = nodes(Settings()).find(item => typeof item.tag === 'function');
+  screen = 'source';
+  const triggers = nodes(source.tag(source.props)).find(item => typeof item.tag === 'function');
+  screen = 'triggers';
+  let saved;
+  const render = () => triggers.tag({...triggers.props, save: (...args) => { saved = args; }});
+  const options = nodes(render()).filter(item => item.tag === 'input');
+  assert.deepEqual(options.map(item => item.props.checked), [false, true, true, true, true, true]);
+  assert.ok(nodes(render()).includes('已完成'));
+  assert.ok(nodes(render()).includes('出错'));
+  assert.equal(button(render(), '保存触发时机').props.disabled, true);
+  options[5].props.onChange({target: {checked: false}});
+  render().props.onSubmit({preventDefault() {}});
+  assert.deepEqual(saved, [{instance: 'panel', revision: 'source', triggerRevision: 'preferences', disabled: ['thinking', 'error']}, 'triggers']);
 });
 
 test('single-package migration preserves unrelated patches and rejects ambiguous registration settings', () => {
@@ -147,9 +186,11 @@ test('the actual paired rc.3 tarballs register one named slot, preserve identiti
     assert.match(bindingManifest.main, /enrollment-backend-host/);
     const singleManifest = JSON.parse(readFileSync(join(single, 'package.json'), 'utf8'));
     assert.equal(singleManifest.name, hubManifest.name);
-    assert.equal(singleManifest.version, '0.0.10');
-    assert.equal(singleManifest.peerDependencies['@deepseek-ai/dsh-host-webserver'], '0.2.2-rc.5');
-    assert.equal(singleManifest.peerDependencies['@deepseek-ai/dsh-client-connection'], '0.2.2-rc.5');
+    assert.equal(singleManifest.version, '0.0.25');
+    assert.equal(singleManifest.peerDependencies['@deepseek-ai/cordis'], '4.1.0 || 4.2.0');
+    assert.equal(singleManifest.peerDependencies['@deepseek-ai/schemastery'], '3.19.0 || 3.20.0');
+    assert.equal(singleManifest.peerDependencies['@deepseek-ai/dsh-host-webserver'], '0.2.2-rc.5 || 0.3.0-rc.1');
+    assert.equal(singleManifest.peerDependencies['@deepseek-ai/dsh-client-connection'], '0.2.2-rc.5 || 0.3.0-rc.1');
     assert.ok(existsSync(join(single, 'apps/dsh-plugin/desktop-enrollment-config.mjs')));
     assert.ok(!existsSync(join(single, 'apps/dsh-plugin/enrollment-backend-host.mjs')));
     assert.deepEqual(mountClient(single).slots.map(({spec}) => [spec.id, spec.label()]),
@@ -162,12 +203,12 @@ test('the actual paired rc.3 tarballs register one named slot, preserve identiti
 
     const fixtureRoot = realpathSync(mkdtempSync(join(tmpdir(), 'hub-entry-')));
     t.after(() => rmSync(fixtureRoot, {recursive: true, force: true}));
-    const rc5 = process.env.DSH_DESKTOP_RC5_APP;
-    if (rc5) {
-      const result = JSON.parse(execFileSync(join(rc5, 'Contents/MacOS/DeepSeek Harness'),
-        [realpathSync('tests/fixtures/desktop-plugin-host.mjs'), fixtureRoot, process.cwd(), rc5, single, hub, backend],
+    const desktopApp = process.env.DSH_DESKTOP_APP ?? process.env.DSH_DESKTOP_RC5_APP;
+    if (desktopApp) {
+      const result = JSON.parse(execFileSync(join(desktopApp, 'Contents/MacOS/DeepSeek Harness'),
+        [realpathSync('tests/fixtures/desktop-plugin-host.mjs'), fixtureRoot, process.cwd(), desktopApp, single, hub, backend],
         {cwd: fixtureRoot, env: {...process.env, ELECTRON_RUN_AS_NODE: '1'}, encoding: 'utf8', timeout: 12000}));
-      assert.deepEqual(result, {rc5: true, oldSkipped: true, singleLayer: true, realConnection: true, realForward: true,
+      assert.deepEqual(result, {desktopApp: true, oldSkipped: true, singleLayer: true, realConnection: true, realForward: true,
         originalIndexPreserved: true, oldOwnerExcluded: true, released: true, rollbackSnapshot: true, codexHooks: true});
     }
     const fixture = 'desktop-plugin-entry.mjs';
@@ -239,7 +280,7 @@ test('the actual paired rc.3 tarballs register one named slot, preserve identiti
     await command;
 
     const local = view(bindStatus({phase: 'bound'}));
-    assert.match(visible(local), /本地已保存绑定.*本次尚未从设备核对/);
+    assert.match(visible(local), /本地已保存绑定.*本次尚未通过 USB 验证绑定/);
     assert.match(visible(local), /已读取设备信息/);
     assert.equal(button(local, '验证绑定').props.disabled, false);
     const reading = button(local, '查询设备').props.onClick();
@@ -507,3 +548,34 @@ test('the actual paired rc.3 tarballs register one named slot, preserve identiti
     assert.equal(cancelled, sample.requestId);
     assert.equal(samples, 1);
   });
+
+test('animation picker lists only confirmed choices and keeps unavailable saved actions resettable', () => {
+  const view = {source: 'dsh', scope: 'all', sessionId: '', instance: 'panel', revision: 'source',
+    aggregateSources: ['dsh'], available: ['off','dsh'], status: 'ready',
+    triggers: {revision: 'triggers', available: ['working'], disabled: []},
+    actions: {revision: 'choices', confirmed: [1, 2], mapping: {working: 41}}};
+  let screen, draft = view.actions.mapping, submitted;
+  const Settings = makeTaskSourceSettings({Fragment: 'fragment', createElement: (tag, props, ...children) => ({tag, props, children}),
+    useEffect() {}, useRef() {}, useState(initial) {
+      if (screen === 'actions') return [draft, update => { draft = update(draft); }];
+      return [screen === undefined && initial === null ? view : initial, () => {}];
+    }}, {});
+  const source = nodes(Settings()).find(item => typeof item.tag === 'function');
+  screen = 'source';
+  const controls = nodes(source.tag(source.props));
+  const details = controls.find(item => item.tag === 'details');
+  assert.ok(nodes(details).includes('已自定义 1 项 · 1 项待确认'));
+  const picker = nodes(details).find(item => item.props?.key === 'choices');
+  screen = 'actions';
+  const render = () => picker.tag({...picker.props, save: (...args) => { submitted = args; }});
+  const options = nodes(render()).filter(item => item.tag === 'option');
+  assert.deepEqual(options.map(item => item.props.value), ['', 41, 1, 2]);
+  assert.equal(options[1].props.disabled, true);
+  const select = value => nodes(render()).find(item => item.tag === 'select').props.onChange({target: {value}});
+  select('1');
+  view.actions.confirmed = [2];
+  assert.ok(button(render(), '保存动画').props.disabled);
+  select('');
+  render().props.onSubmit({preventDefault() {}});
+  assert.deepEqual(submitted, [{instance: 'panel', revision: 'source', actionRevision: 'choices', mapping: {}}, 'actions']);
+});

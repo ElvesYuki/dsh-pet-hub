@@ -39,11 +39,16 @@ size_t encode(const Status &s, std::span<uint8_t, max_size> out) {
   auto *p = out.data();
   p[0] = version;
   p[1] = s.slot;
-  p[2] = (s.battery ? 1 : 0) | (s.touch ? 2 : 0) | (s.imu ? 4 : 0);
+  const bool imu = s.imu && header+s.version.size()+(s.battery ? 8 : 0)+(s.touch ? 6 : 0)+18 <= max_size;
+  p[2] = (s.battery ? 1 : 0) | (s.touch ? 2 : 0) | (imu ? 4 : 0);
   p[3] = uint8_t(s.version.size());
   p[4] = uint8_t(s.busy) | uint8_t(s.selected) << 1;
-  std::copy(s.version.begin(), s.version.end(), p + 5);
-  p += 5 + s.version.size();
+  if constexpr (managed) {
+    // Shared layout, 3 MiB slots, resource format 3. No panel commands yet.
+    p[5]=3; p[6]=3; p[7]=3; p[8]=0;
+  }
+  std::copy(s.version.begin(), s.version.end(), p + header);
+  p += header + s.version.size();
   if (s.battery) {
     const auto &b = *s.battery;
     p[0] = b.present; p[1] = b.usb; p[2] = b.percent; p[3] = b.flow; p[4] = b.phase; p[5] = 0;
@@ -56,7 +61,7 @@ size_t encode(const Status &s, std::span<uint8_t, max_size> out) {
     put16(p + 4, s.touch->y);
     p += 6;
   }
-  if (s.imu) {
+  if (imu) {
     for (auto v : s.imu->mg) { put16(p, uint16_t(v)); p += 2; }
     for (auto v : s.imu->mdps) { pet::put32(p, uint32_t(v)); p += 4; }
   }
@@ -67,11 +72,14 @@ std::optional<Status> decode(Bytes data) {
   if (data.size() < min_size || data.size() > max_size || data[0] != version ||
       (data[2] & ~7) || (data[4] & ~3)) return {};
   const auto *p = data.data();
+  if constexpr (managed) {
+    if (p[5]!=3 || p[6]!=3 || p[7]!=3 || p[8]!=0) return {};
+  }
   const auto flags = data[2], length = data[3];
-  if (data.size() != size_t(5 + length + (flags & 1 ? 8 : 0) + (flags & 2 ? 6 : 0) + (flags & 4 ? 18 : 0)))
+  if (data.size() != size_t(header + length + (flags & 1 ? 8 : 0) + (flags & 2 ? 6 : 0) + (flags & 4 ? 18 : 0)))
     return {};
-  Status s{{reinterpret_cast<const char *>(p + 5), length}, data[1], bool(p[4] & 1), bool(p[4] & 2), {}, {}, {}};
-  p += 5 + length;
+  Status s{{reinterpret_cast<const char *>(p + header), length}, data[1], bool(p[4] & 1), bool(p[4] & 2), {}, {}, {}};
+  p += header + length;
   if (flags & 1) {
     if (p[0] > 1 || p[1] > 1 || p[5]) return {};
     s.battery = Battery{bool(p[0]), bool(p[1]), p[2], p[3], p[4], u16(p + 6)};

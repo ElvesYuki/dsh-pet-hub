@@ -16,13 +16,14 @@ const bundle = pathToFileURL(join(asar, 'dsh/node_modules/@deepseek-ai') + '/');
 const url = file => pathToFileURL(file).href;
 const nn = 'dsh-pet-hub', old = 'dsh-pet-hub-boot-review';
 const json = path => JSON.parse(readFileSync(path, 'utf8'));
-assert.equal(json(join(asar, 'package.json')).version, '0.2.2-rc.5');
+const desktopVersion = json(join(asar, 'package.json')).version;
+assert.ok(['0.2.2-rc.5', '0.3.0-rc.1'].includes(desktopVersion));
 assert.ok(process.versions.electron);
 const {planDesktopPluginMigration} = await import(url(join(repo, 'scripts/lib/desktop-plugin-migration.mjs')));
 const {loadProfileDirectory, getDshRuntimeVersion} = await import(new URL('dsh-app-boot/lib/index.js', bundle));
 const {Context} = await import(new URL('cordis/lib/index.js', bundle));
 const connection = await import(new URL('dsh-client-connection/lib/index.js', bundle));
-assert.equal(getDshRuntimeVersion(), '0.2.2-rc.5');
+assert.equal(getDshRuntimeVersion(), desktopVersion);
 registerHooks({resolve(specifier, context, next) {
   if (specifier === '@deepseek-ai/schemastery')
     return {url: new URL('schemastery/lib/index.mjs', bundle).href, format: 'module', shortCircuit: true};
@@ -115,19 +116,34 @@ try {
   const connectionHandle = ctx.plugin(connection, {});
   handles.push(connectionHandle);
   await connectionHandle;
+  let cookie, web;
+  if (desktopVersion === '0.3.0-rc.1') {
+    const auth = await import(new URL('dsh-host-authentication-desktop/lib/index.js', bundle));
+    const {WebServer} = await import(new URL('dsh-host-webserver/lib/index.js', bundle));
+    const secret = randomBytes(32).toString('base64url');
+    const handle = ctx.plugin(auth, {readSecret: () => secret});
+    handles.push(handle);
+    await handle;
+    cookie = 'dsh-desktop-session=' + secret;
+    web = Object.assign(Object.create(WebServer.prototype), {ctx});
+  }
   server = createServer((req, res) => {
     const path = new URL(req.url, 'http://localhost').pathname;
     const route = routes.get(path) ?? (path.startsWith('/api/') && routes.get('/api'));
     if (!route) { res.writeHead(404); res.end(); return; }
-    void Promise.resolve(route.handler(req, res)).catch(() => { if (!res.headersSent) res.writeHead(500); res.end(); });
+    const admission = web?.authorize({url: new URL(req.url, origin), headers: req.headers, method: req.method}, route.auth);
+    if (admission?.kind === 'deny') { res.writeHead(admission.status); res.end(); return; }
+    void Promise.resolve(route.handler(req, res, admission?.peer)).catch(() => { if (!res.headersSent) res.writeHead(500); res.end(); });
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   const origin = 'http://127.0.0.1:' + server.address().port;
-  const grant = await fetch(ctx.get('connection').authenticatedUrl(origin + '/connect'), {redirect: 'manual'});
-  assert.ok([302, 303].includes(grant.status));
-  const cookie = grant.headers.get('set-cookie').split(';')[0];
-  await grant.body?.cancel();
+  if (!web) {
+    const grant = await fetch(ctx.get('connection').authenticatedUrl(origin + '/connect'), {redirect: 'manual'});
+    assert.ok([302, 303].includes(grant.status));
+    cookie = grant.headers.get('set-cookie').split(';')[0];
+    await grant.body?.cancel();
+  }
 
   const source = readFileSync(join(asar, 'lib/main.js'), 'utf8');
   const snippets = [/^const WITHHELD_RESPONSE_HEADERS = \[[\s\S]*?^\];/m, /^const PLUGIN_BUNDLE_PATH = .*;$/m,
@@ -195,6 +211,20 @@ try {
   assert.equal((await selectSource({...choice, endpoint: 'never writable'})).status, 400);
   assert.equal((await selectSource(choice)).status, 200);
   assert.equal((await selectSource(choice)).status, 409);
+  const chosen = await (await desktop(motionPath + 'status')).json();
+  assert.deepEqual(chosen.actions, {revision: 'initial', confirmed: [], mapping: {}});
+  const saveActions = mapping => desktop(motionPath + 'actions', {method: 'POST',
+    headers: {'Content-Type': 'application/json', 'X-Pet-Hub': '1'}, body: JSON.stringify({
+      instance: chosen.instance, revision: chosen.revision, actionRevision: 'initial', mapping})});
+  assert.equal((await saveActions({working: 4})).status, 400);
+  assert.equal((await saveActions({working: 1})).status, 409);
+  assert.equal((await saveActions({})).status, 200);
+  const edit = {instance: chosen.instance, revision: chosen.revision, triggerRevision: chosen.triggers.revision, disabled: ['thinking']};
+  const saveTriggers = body => desktop(motionPath + 'triggers', {method: 'POST',
+    headers: {'Content-Type': 'application/json', 'X-Pet-Hub': '1'}, body: JSON.stringify(body)});
+  assert.equal((await saveTriggers({...edit, disabled: ['unknown']})).status, 400);
+  assert.equal((await saveTriggers(edit)).status, 200);
+  assert.equal((await saveTriggers(edit)).status, 409);
   let sourceStatus;
   for (let attempt = 0; attempt < 100; attempt++) {
     sourceStatus = await (await desktop(motionPath + 'status')).json();
@@ -208,6 +238,8 @@ try {
     body: JSON.stringify({operation: 'info', instanceId: first.instanceId, revision: first.revision})});
   assert.equal(stale.status, 409);
   await stale.body?.cancel();
+  assert.equal((await selectSource({instance: sourceStatus.instance, revision: sourceStatus.revision,
+    source: 'dsh', sessionId: '', scope: 'all'})).status, 200);
   await next.dispose();
   handles.pop();
   assert.equal((await desktop(motionPath + 'status')).status, 404);
@@ -215,11 +247,26 @@ try {
   assert.equal(existsSync(join(runtimeDirectory, 'hub.sock')), false);
 
   const hookSocket = join(root, 'query', 'codex.sock');
+  ctx.set('sessionController', undefined);
   const hooks = await mount({taskMotion: {enabled: true, codexHookSocket: hookSocket}});
   const afterReload = await (await desktop(motionPath + 'status')).json();
   assert.deepEqual(afterReload.available, ['off', 'dsh', 'codex']);
-  assert.deepEqual(afterReload.aggregateSources, ['dsh', 'codex']);
+  assert.deepEqual(afterReload.aggregateSources, ['codex']);
   assert.equal(afterReload.source, 'dsh');
+  assert.equal(afterReload.scope, 'all');
+  assert.deepEqual(afterReload.triggers.disabled, ['thinking']);
+  assert.deepEqual(afterReload.triggers.available, ['thinking', 'working', 'waiting', 'result', 'success', 'error']);
+  ctx.set('sessionController', services.sessionController);
+  let recovered;
+  for (let attempt = 0; attempt < 60; attempt++) {
+    recovered = await (await desktop(motionPath + 'status')).json();
+    if (recovered.status === 'ready') break;
+    await delay(100);
+  }
+  assert.equal(recovered.status, 'ready');
+  assert.equal(recovered.state, 'thinking');
+  assert.deepEqual(recovered.aggregateSources, ['dsh', 'codex']);
+  assert.equal(recovered.revision, afterReload.revision);
   assert.equal(existsSync(hookSocket), false);
   assert.equal((await selectSource({instance: afterReload.instance, revision: afterReload.revision,
     source: 'codex', sessionId: 'app-fixture'})).status, 200);
@@ -276,7 +323,7 @@ try {
   writeFileSync(patchPath, backup[1]);
   assert.deepEqual(load().patches, original.patches);
   assert.deepEqual(readFileSync(patchPath), backup[1]);
-  console.log(JSON.stringify({rc5: true, oldSkipped: true, singleLayer: true, realConnection: true, realForward: true,
+  console.log(JSON.stringify({desktopApp: true, oldSkipped: true, singleLayer: true, realConnection: true, realForward: true,
     originalIndexPreserved: true, oldOwnerExcluded: true, released: true, rollbackSnapshot: true, codexHooks: true}));
 } finally {
   for (const handle of handles.reverse()) await handle.dispose();

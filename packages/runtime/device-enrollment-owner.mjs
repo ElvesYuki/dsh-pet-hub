@@ -5,6 +5,8 @@ import {id, increment, keys, requireThat, uint64} from '../core/protocol.mjs';
 import {createPbp1BindingVerifier, pbp1BindingTranscript, pbp1EnrollmentBody} from './native400-pbp1-binding.mjs';
 import {createBootEnrollment} from './device-enrollment.mjs';
 import {createBootProof, decodeBootReply, encodeBootRequest, supportsUsbEnrollment} from './device-enrollment-wire.mjs';
+import {exchangeUsbSound} from './usb-sound.mjs';
+import {createPanelExchange} from './panel-control.mjs';
 import {exchangeDesktopNetwork} from './usb-wifi-settings.mjs';
 import {exchangeDesktopWeather} from './usb-weather-settings.mjs';
 import {armDeviceTcpOverUsb, createDeviceTcpTrust, setDeviceLanDiscoveryOverUsb} from './device-tcp-trust.mjs';
@@ -26,7 +28,7 @@ function signingKey(candidate) {
  * provider retains private keys and returns only references and signing handles.
  * The caller owns the index and closes it after the owner has stopped. */
 export function createEnrollmentCoordinator({store, openSession, keys: keyProvider, now, poll = delay, usbEnrollment = false,
-  networkAllowed, lanUsbIdentity, lanPins, statusV2 = false} = {}) {
+  networkAllowed, settingTarget, lanUsbIdentity, lanPins, statusV2 = false} = {}) {
   requireThat(typeof openSession === 'function' && typeof keyProvider?.prepare === 'function' &&
     typeof keyProvider.lookup === 'function' && typeof poll === 'function' && typeof usbEnrollment === 'boolean' &&
     (networkAllowed === undefined || typeof networkAllowed === 'function') && typeof statusV2 === 'boolean' &&
@@ -62,6 +64,32 @@ export function createEnrollmentCoordinator({store, openSession, keys: keyProvid
 
     try {
       signal.throwIfAborted();
+      if (desktop?.kind === 'panel') {
+        const target = settingTarget?.();
+        return await panelExchange(target, desktop.input, signal,
+          () => target === settingTarget?.() && store.read().revision === expected);
+      }
+      if (desktop?.kind) {
+        const target = settingTarget?.();
+        if (target) {
+          const op = desktop.input.operation;
+          if (op !== 'info') {
+            if (needsReadback.has(desktop.kind)) return {status: 'unknown'};
+            if (!observedSettings.get(target)?.has(desktop.kind)) return {status: 'state_changed'};
+          }
+          const result = await target(desktop.kind + '-' + op, desktop.input, signal);
+          if (store.read().revision !== expected) return {status: op === 'info' ? 'unavailable' : 'unknown'};
+          if (op !== 'info' && result.status === 'unknown') needsReadback.add(desktop.kind);
+          if (op === 'info' && result.status === 'ok') {
+            needsReadback.delete(desktop.kind);
+            if (!observedSettings.has(target)) observedSettings.set(target, new Set());
+            observedSettings.get(target).add(desktop.kind);
+          }
+          return result;
+        }
+        if (desktop.kind === 'clock') return {status: 'unavailable'};
+        if (desktop.input.operation !== 'info' && needsReadback.has(desktop.kind)) return {status: 'unknown'};
+      }
       session = await openSession({signal});
       requireThat(typeof session?.exchange === 'function' && typeof session.close === 'function', 'device_boot_peer_unavailable');
       const read = await request('binding-info', Buffer.alloc(0));
@@ -95,10 +123,12 @@ export function createEnrollmentCoordinator({store, openSession, keys: keyProvid
         }
         if (desktop) {
           requireThat(networkAllowed() && typeof session.exchangeDesktop === 'function', 'device_network_target');
-          return await desktop.exchange(session, desktop.input, signal, () => {
+          const result = await desktop.exchange(session, desktop.input, signal, () => {
             requireThat(networkAllowed() && store.read().revision === expected, 'device_network_target');
             writeStarted = true;
           }, {revision: expected, statusV2});
+          if (desktop.kind && desktop.input.operation === 'info' && result.status === 'ok') needsReadback.delete(desktop.kind);
+          return result;
         }
         return;
       }
@@ -176,7 +206,9 @@ export function createEnrollmentCoordinator({store, openSession, keys: keyProvid
     }
   }
 
-  function desktopOperation(exchange) {
+  const panelExchange = createPanelExchange();
+  const needsReadback = new Set(), observedSettings = new WeakMap();
+  function desktopOperation(exchange, kind) {
     return (input, {signal} = {}) => {
       requireThat(!closed && !closeFailed && input.instanceId === instanceId && input.revision === revision,
         'device_boot_stale');
@@ -189,7 +221,7 @@ export function createEnrollmentCoordinator({store, openSession, keys: keyProvid
       issue = null;
       checkedRevision = undefined;
       advance();
-      job.done = Promise.resolve().then(() => run(job, 'desktop', expected.revision, {input, exchange}, signal));
+      job.done = Promise.resolve().then(() => run(job, 'desktop', expected.revision, {input, exchange, kind}, signal));
       return job.done;
     };
   }
@@ -252,7 +284,9 @@ export function createEnrollmentCoordinator({store, openSession, keys: keyProvid
       return status();
     },
     ...(networkAllowed ? {network: desktopOperation(exchangeDesktopNetwork),
-      weather: desktopOperation(exchangeDesktopWeather)} : {}),
+      weather: desktopOperation(exchangeDesktopWeather, 'weather'),
+      sound: desktopOperation(exchangeUsbSound), panel: desktopOperation(null, 'panel'),
+      ...(settingTarget ? {settingsOnline: () => Boolean(settingTarget()), clock: desktopOperation(null, 'clock')} : {})} : {}),
     ...(lanPins ? {lanLoad() {
       requireThat(!closed && !current && !lanTrust && !lanAttempted && networkAllowed(), 'device_lan_pin_state');
       const binding = store.read(), point = lanPins.load(binding);

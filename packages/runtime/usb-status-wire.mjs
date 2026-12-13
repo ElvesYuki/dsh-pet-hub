@@ -1,7 +1,7 @@
 import {randomBytes} from 'node:crypto';
 import {setTimeout as delay} from 'node:timers/promises';
 import {serialLines} from './serial-lines.mjs';
-import {decodeStatusV2} from './device-status-wire.mjs';
+import {decodeManagedStatus, decodeStatusV2} from './device-status-wire.mjs';
 
 export const usbStatusPrefix = '@VP8_STATUS3 ';
 
@@ -9,7 +9,7 @@ export function decodeUsbStatusBody(source) {
   if (source.length < 8 || source.length > 92 || !/^[A-Za-z0-9+/]+={0,2}$/.test(source)) return;
   const bytes = Buffer.from(source, 'base64');
   if (bytes.toString('base64') !== source) return;
-  try { return decodeStatusV2(bytes); }
+  try { return bytes[0] === 3 ? decodeManagedStatus(bytes) : decodeStatusV2(bytes); }
   catch (error) { if (error.code !== 'vpl1_status') throw error; }
 }
 

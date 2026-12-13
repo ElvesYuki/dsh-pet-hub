@@ -12,7 +12,7 @@
 
 namespace vp8_lan {
 enum class Kind : uint8_t {
-  device_hello = 1, hub_auth, device_finish, hub_finish, ready = 16, control, status, status_ack,
+  device_hello = 1, hub_auth, device_finish, hub_finish, ready = 16, control, status, status_ack, setting, setting_reply,
 };
 constexpr uint8_t push_capability = 0x04, push_mode = 3;
 constexpr size_t header_size = 8, hello_size = 194, auth_prefix_size = 98;
@@ -34,6 +34,8 @@ inline void put64(uint8_t *p, uint64_t value) {
   put32(p, uint32_t(value));
   put32(p + 4, uint32_t(value >> 32));
 }
+
+using Setting = std::array<uint8_t, 80>;
 
 struct Packet {
   std::array<uint8_t, header_size + max_body> data{};
@@ -58,6 +60,7 @@ inline bool valid_length(Kind kind, size_t size) {
     case Kind::ready: return size == envelope_size + 4;
     case Kind::control: return size == envelope_size + vp8_control::frame_size;
     case Kind::status: return size >= envelope_size + min_status_size && size <= envelope_size + max_status_size;
+    case Kind::setting: case Kind::setting_reply: return size == envelope_size + Setting{}.size();
     case Kind::status_ack: return size == envelope_size + status_context_size;
   }
   return false;

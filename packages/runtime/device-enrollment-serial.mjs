@@ -73,7 +73,7 @@ export function createBootSerial({port, usbIdentity, helper, fixture = false, ti
   };
 }
 
-function serialSession(io, timeoutMs, confirmNode) {
+export function serialSession(io, timeoutMs, confirmNode) {
   const stop = new AbortController();
   let active, closed, failed = false;
   async function run(request, {prefix, match, signal: caller, beforeWrite, allowTimeout, bindingProbe}) {
@@ -161,7 +161,7 @@ function serialSession(io, timeoutMs, confirmNode) {
     exchangeDesktop(request, options) {
       need(!active && !closed && !failed, 'device_serial_busy');
       need(Buffer.isBuffer(request) && request.length <= 383 && request.at(-1) === 10 &&
-        ['@VP8_DESKNET2 ', '@VP8_DESKNET3 ', '@VP8_DESKWEATHER1 ', '@VP8_OTA STATUS ', '@VP8_VPCNET1 ', '@VP8_STATUS3 ', '@BINDKEY '].includes(options.prefix),
+        ['@AUDIO ', '@VP8_DESKNET2 ', '@VP8_DESKNET3 ', '@VP8_DESKWEATHER1 ', '@VP8_OTA STATUS ', '@VP8_VPCNET1 ', '@VP8_STATUS3 ', '@BINDKEY '].includes(options.prefix),
       'device_serial_frame');
       return start(request, options);
     },
